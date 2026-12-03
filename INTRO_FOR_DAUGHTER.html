@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>あなた専用の勉強パートナー、できました。</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+    background: #f9f7ff;
+    color: #333;
+    line-height: 1.6;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    color: white;
+    text-align: center;
+    padding: 56px 24px 44px;
+  }
+  .hero .emoji-big { font-size: 52px; display: block; margin-bottom: 14px; }
+  .hero h1 { font-size: 25px; font-weight: 700; margin-bottom: 10px; letter-spacing: 0.03em; }
+  .hero p  { font-size: 15px; opacity: 0.92; max-width: 480px; margin: 0 auto; }
+
+  .one-liner {
+    background: white;
+    margin: 24px auto;
+    max-width: 680px;
+    border-radius: 16px;
+    padding: 26px 24px;
+    text-align: center;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.07);
+    border-left: 5px solid #667eea;
+  }
+  .one-liner .label { font-size: 11px; color: #999; letter-spacing: 0.1em; margin-bottom: 8px; }
+  .one-liner .main  { font-size: 19px; font-weight: 700; color: #333; }
+  .one-liner .sub   { font-size: 13px; color: #777; margin-top: 6px; }
+
+  .section-title {
+    text-align: center;
+    font-size: 13px;
+    color: #888;
+    letter-spacing: 0.1em;
+    margin: 30px 0 12px;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 14px;
+    padding: 0 16px;
+    max-width: 900px;
+    margin: 0 auto;
+  }
+  .card {
+    background: white;
+    border-radius: 16px;
+    padding: 22px 20px;
+    box-shadow: 0 3px 16px rgba(0,0,0,0.06);
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  .card .icon { font-size: 34px; flex-shrink: 0; line-height: 1; margin-top: 2px; }
+  .card h3 { font-size: 16px; font-weight: 700; margin-bottom: 5px; }
+  .card p  { font-size: 13px; color: #666; }
+  .card .tag {
+    display: inline-block;
+    background: #f0eeff;
+    color: #667eea;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 20px;
+    margin-top: 8px;
+  }
+
+  .faq { max-width: 640px; margin: 28px auto; padding: 0 16px; }
+  .faq-item {
+    background: white;
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 10px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.05);
+  }
+  .faq-item .q { font-size: 14px; font-weight: 700; color: #764ba2; margin-bottom: 6px; }
+  .faq-item .q::before { content: "Q. "; }
+  .faq-item .a { font-size: 13px; color: #555; }
+  .faq-item .a::before { content: "→ "; color: #667eea; font-weight: 700; }
+
+  .cta { text-align: center; padding: 36px 24px 56px; }
+  .cta p { font-size: 14px; color: #888; margin-bottom: 20px; }
+  .cta a {
+    display: inline-block;
+    background: linear-gradient(135deg, #667eea, #764ba2);
+    color: white;
+    text-decoration: none;
+    padding: 16px 48px;
+    border-radius: 50px;
+    font-size: 17px;
+    font-weight: 700;
+    box-shadow: 0 6px 24px rgba(102,126,234,0.4);
+  }
+  .cta .small { font-size: 11px; color: #aaa; margin-top: 14px; }
+
+  footer {
+    text-align: center;
+    font-size: 11px;
+    color: #bbb;
+    padding: 20px;
+    border-top: 1px solid #eee;
+  }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <span class="emoji-big">🎓</span>
+  <h1>あなただけの勉強パートナー、<br>できました。</h1>
+  <p>松江北高・理数科1年生のための<br>AIスタディパートナー</p>
+</div>
+
+<div class="one-liner">
+  <div class="label">一言で言うと</div>
+  <div class="main">「ちょっとこれ質問したい」「間違えた問題まとめたい」がスマホ1台で完結する道具です。</div>
+  <div class="sub">架空の記録や押しつけは一切ゼロ。使いたい機能だけ使えばOK。</div>
+</div>
+
+<div class="section-title">▼ できること5つ</div>
+<div class="cards">
+
+  <div class="card">
+    <div class="icon">💬</div>
+    <div>
+      <h3>写真を送るだけで、24時間いつでも質問できる</h3>
+      <p>数式や化学式を手打ちする必要なし。問題の写真を貼って「どこが間違ってる？」と聞くだけ。「💡ヒントだけ」も「📖サクッと解説」も選べます。</p>
+      <span class="tag">24時間質問部屋タブ</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="icon">📸</div>
+    <div>
+      <h3>間違えた問題を撮るだけで弱点リスト化</h3>
+      <p>解けなかった問題を撮影 → AIが原因とヒントを整理。忘れるころ（1日後・3日後…）に「今日やる問題」として再表示してくれます。</p>
+      <span class="tag">弱点克服＆復習ドリルタブ</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="icon">🏠</div>
+    <div>
+      <h3>今日やることを1行メモ＆達成チェック</h3>
+      <p>「化学プリント終わらせる」を1行入れるだけでもOK。寝る前に一言メモを残すと、AIが今日の頑張りにコメントをくれます。</p>
+      <span class="tag">本日のダッシュボードタブ</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="icon">🎯</div>
+    <div>
+      <h3>時間がない日でも時間割をサクッと作成</h3>
+      <p>「今日は2時間だけ」「この宿題を最優先」と入れるだけで、科目バランスのよい時間割を提案してくれます。</p>
+      <span class="tag">今日の作戦会議タブ</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="icon">🗺️</div>
+    <div>
+      <h3>次の課題テスト・進研模試までの地図が見える</h3>
+      <p>1/8課題テスト・1/13進研模試・1/29駿台模試・2/18学年末までの日数や、自分の試験範囲・単元進捗を自由にメモできます。</p>
+      <span class="tag">全体ロードマップタブ</span>
+    </div>
+  </div>
+
+</div>
+
+<div class="section-title" style="margin-top:36px;">▼ 「でも…」への正直な答え</div>
+<div class="faq">
+
+  <div class="faq-item">
+    <div class="q">勝手に変なデータや目標を入れられてない？</div>
+    <div class="a">最初は完全なゼロ状態（架空の成績や連続記録はなし）です。まずは質問部屋の1問だけでも、左メニューの「全データを消去してゼロから始める」でいつでもやり直せます。</div>
+  </div>
+
+  <div class="faq-item">
+    <div class="q">AIって間違えない？信用していい？</div>
+    <div class="a">AIもときどき間違えます。だから「答えを丸写しする道具」ではなく「考えるヒントや検算に使う道具」にするのが一番。Pythonの厳密計算ツールも入っています。</div>
+  </div>
+
+  <div class="faq-item">
+    <div class="q">これって結局お父さんが管理・監視するやつ？</div>
+    <div class="a">違います。お父さんは動く環境を用意しただけで、何を入れるか・いつ使うかは全部あなた任せ。嫌なら左メニューからいつでも全データをリセットできます。</div>
+  </div>
+
+  <div class="faq-item">
+    <div class="q">毎日使わないといけない？</div>
+    <div class="a">強制はゼロです。「テスト前に質問部屋だけ使う」「気が向いた日だけ使う」でまったく問題ありません。</div>
+  </div>
+
+</div>
+
+<div class="cta">
+  <p>まずは質問部屋で1問だけ試してみて。<br>合わなければ閉じて大丈夫。</p>
+  <a href="https://matsuekita-med-partner.streamlit.app" target="_blank">
+    🚀 アプリを開いてみる
+  </a>
+  <div class="small">ブラウザで開きます。アカウント作成不要。</div>
+</div>
+
+<footer>
+  松江北高校・理数科専用 AI スタディパートナー
+</footer>
+
+</body>
+</html>

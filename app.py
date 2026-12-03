@@ -1,4 +1,6 @@
+from __future__ import annotations
 import streamlit as st
+from typing import Optional
 import pandas as pd
 import numpy as np
 import datetime
@@ -7,6 +9,7 @@ import json
 import sqlite3
 import re
 import math
+import html
 
 # Google Generative AI (Gemini)
 try:
@@ -20,7 +23,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 # ==========================================
-# ページ基本設定
+# ページ基本設定 & レスポンシブ / 印刷 CSS
 # ==========================================
 st.set_page_config(
     page_title="AI学習パートナー - 松江北高理数科・医学部特化",
@@ -29,18 +32,16 @@ st.set_page_config(
     initial_sidebar_state="auto"
 )
 
-# スマホ画面最適化 CSS
 st.markdown("""
 <style>
-    /* スマホ画面の余白調整 */
+    /* スマホ画面の余白・タップ領域最適化 */
     @media (max-width: 768px) {
         .block-container {
-            padding-top: 1.2rem !important;
+            padding-top: 1.0rem !important;
             padding-bottom: 2rem !important;
-            padding-left: 0.8rem !important;
-            padding-right: 0.8rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
         }
-        /* タブのフォントとタップ領域 */
         .stTabs [data-baseweb="tab-list"] {
             gap: 4px;
             overflow-x: auto;
@@ -48,19 +49,34 @@ st.markdown("""
             -webkit-overflow-scrolling: touch;
         }
         .stTabs [data-baseweb="tab"] {
-            font-size: 0.88rem !important;
+            font-size: 0.85rem !important;
             padding: 8px 10px !important;
         }
-        /* ボタンのタップしやすさ向上 */
         .stButton>button {
             width: 100%;
             border-radius: 8px;
             padding: 10px 14px;
             font-size: 0.95rem;
         }
-        /* メトリクスの数字サイズ */
         [data-testid="stMetricValue"] {
-            font-size: 1.4rem !important;
+            font-size: 1.35rem !important;
+        }
+    }
+
+    /* ブラウザ印刷 (Cmd+P) 用：テスト用紙のみをA4で綺麗に印刷 */
+    @media print {
+        [data-testid="stSidebar"],
+        [data-testid="stHeader"],
+        [data-testid="stToolbar"],
+        .no-print {
+            display: none !important;
+        }
+        .block-container {
+            padding: 0 !important;
+            max-width: 100% !important;
+        }
+        .print-card {
+            page-break-inside: avoid;
         }
     }
 </style>
@@ -77,26 +93,56 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive"
 ]
 
+ALL_SYNC_TABLES = [
+    "study_logs",
+    "weakness_db",
+    "target_roadmap",
+    "chat_history",
+    "app_meta",
+    "exam_records",
+    "unit_progress",
+]
+
+DEFAULT_WELCOME_CHAT = (
+    "こんにちは！質問部屋へようこそ。\n\n"
+    "数学・化学・物理・英語で「途中から止まった」「なんでこう変形するの？」と思ったら、"
+    "言葉でも**問題の写真**でもそのまま送ってください。\n\n"
+    "上のスイッチで **『💡 ヒントで考える』** と **『📖 サクッと解説を見る』** をいつでも切り替えられます。"
+)
+
+
 def extract_spreadsheet_id(input_str: str) -> str:
-    input_str = input_str.strip()
+    """GoogleスプレッドシートのURLまたはID文字列からシートIDを抽出する。"""
+    input_str = (input_str or "").strip()
     match = re.search(r"/d/([a-zA-Z0-9-_]+)", input_str)
-    if match:
-        return match.group(1)
-    return input_str
+    return match.group(1) if match else input_str
+
+
+def render_badge(label: str, icon: str = ""):
+    """Streamlit バージョン差異に配慮してバッジを表示する。"""
+    if hasattr(st, "badge"):
+        st.badge(label, icon=icon or None)
+    else:
+        prefix = f"{icon} " if icon else ""
+        st.caption(f"**[{prefix}{label}]**")
+
 
 # ==========================================
-# ローカルSQLiteデータベース（自動保存エンジン）
+# ローカルSQLiteデータベース & Googleスプレッドシート双方向同期
 # ==========================================
 
 def get_db_connection():
+    """SQLite データベース接続を取得する。"""
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def init_local_db():
+    """SQLite テーブルを作成し、未登録時のみスケジュールと単元リストを初期化する。"""
     conn = get_db_connection()
     cur = conn.cursor()
-    
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS study_logs (
             log_id TEXT PRIMARY KEY,
@@ -173,106 +219,50 @@ def init_local_db():
     conn.commit()
 
     today_str = datetime.date.today().strftime("%Y-%m-%d")
-    
-    # target_roadmap シード（松江北高校 公式行事予定表 連動）
+
+    # 予定ロードマップ（松江北高校 公式年間予定に準拠・偽の過去達成値は入れない）
     cur.execute("SELECT COUNT(*) FROM target_roadmap")
     if cur.fetchone()[0] == 0:
         seed_roadmap = [
-            ("exam", "2学期期末試験", "2026-11-25", "学年トップ5目標", "松江北高 11/25(水)〜12/1(火) 本番！"),
-            ("exam", "3学期 課題テスト（数・英）", "2027-01-08", "満点目標", "冬休み明け実力発揮"),
-            ("exam", "1月 進研学力テスト（高1）", "2027-01-13", "偏差値 72以上", "全国総合学力測定"),
-            ("exam", "校内実力テスト＆駿台模試", "2027-01-29", "校内1位目標", "1/29実力テスト・1/30駿台模試"),
-            ("exam", "学年末試験", "2027-02-18", "学年トップ5維持", "2/18(木)〜2/24(水) 高1総まとめ"),
-            ("exam", "国公立大医学部 前期日程", "2029-02-25", "現役合格目標", "本番最重要ターゲット"),
-            ("subject", "数学 (数I・A 先取り数II・B)", "2027-03-31", "85", "Focus Gold II・B早期完成"),
-            ("subject", "英語 (精読・医系基礎単語)", "2027-03-31", "80", "鉄壁・解釈70の定着"),
-            ("subject", "物理 (物理基礎・力学基礎)", "2027-03-31", "75", "物理のエッセンス力学編"),
-            ("subject", "化学 (化学基礎・物質量・結晶)", "2027-03-31", "88", "モル計算・溶液の性質徹底"),
-            ("subject", "国語・情報 (古典文法・情報I)", "2027-03-31", "70", "定期テスト満点目標"),
+            ("exam", "3学期 課題テスト（数・英）", "2027-01-08", "冬休み総仕上げ", "冬休み明け最初の実力確認"),
+            ("exam", "1月 進研模試（高1総合）", "2027-01-13", "偏差値目標を設定", "全国での現在地を確認"),
+            ("exam", "校内実力テスト＆駿台模試", "2027-01-29", "記述力・思考力勝負", "1/29実力テスト・1/30駿台模試"),
+            ("exam", "学年末試験", "2027-02-18", "高1総まとめ", "2/18(木)〜2/24(水) 高1最後の定期考査"),
+            ("exam", "国公立大医学部 前期日程", "2029-02-25", "現役合格ターゲット", "長期目標"),
+            ("subject", "数学 (数I・A / 先取り数II・B)", "2027-03-31", "0", "Focus Gold・学校プリントの定着"),
+            ("subject", "英語 (精読・単語・文法)", "2027-03-31", "0", "自分の使っている単語帳・問題集"),
+            ("subject", "物理 (物理基礎・力学)", "2027-03-31", "0", "授業プリント・基礎問題精講など"),
+            ("subject", "化学 (化学基礎・物質量・酸塩基)", "2027-03-31", "0", "モル計算・反応式・計算問題"),
+            ("subject", "国語・情報 (古典・現代文・情報I)", "2027-03-31", "0", "定期テスト対策"),
         ]
-        cur.executemany("INSERT INTO target_roadmap (category, title, target_date, progress_or_score, memo) VALUES (?, ?, ?, ?, ?)", seed_roadmap)
+        cur.executemany(
+            "INSERT INTO target_roadmap (category, title, target_date, progress_or_score, memo) VALUES (?, ?, ?, ?, ?)",
+            seed_roadmap
+        )
 
-    # weakness_db シード
-    cur.execute("SELECT COUNT(*) FROM weakness_db")
-    if cur.fetchone()[0] == 0:
-        seed_weakness = [
-            (
-                "W-101", "数学I・A", "2次関数・不等式",
-                "文字定数を含む2次関数の最大・最小（場合分け）",
-                "軸の位置 x = a が区間外・区間内・中央値のいずれにあるかの境界等号忘れ",
-                "グラフの軸と定義域の中心 x = (p+q)/2 の位置関係を必ず図示して分類する",
-                3, (datetime.date.today() - datetime.timedelta(days=3)).strftime("%Y-%m-%d"), 58, "復習待ち"
-            ),
-            (
-                "W-102", "化学基礎", "物質量・化学反応の量的関係",
-                "過不足のある化学反応式のモル計算と気体体積",
-                "反応前・変化量・反応後の3段表のモル比換算ミス",
-                "化学反応式の係数比＝反応するモル比。グラムやリットルのまま計算しないこと",
-                7, (datetime.date.today() - datetime.timedelta(days=7)).strftime("%Y-%m-%d"), 42, "復習待ち"
-            ),
-            (
-                "W-103", "物理基礎", "力学（運動の法則）",
-                "摩擦力（静止摩擦力と動摩擦力）と斜面上のつりあい",
-                "静止摩擦力 f は常に μN ではなく、最大静止摩擦力 μN 以下の外力とつりあう点を見落とした",
-                "物体が動き出す瞬間までは「つりあいの式」、滑り出したら動摩擦力 μ'N",
-                14, (datetime.date.today() - datetime.timedelta(days=14)).strftime("%Y-%m-%d"), 35, "復習待ち"
-            )
-        ]
-        cur.executemany("INSERT INTO weakness_db VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", seed_weakness)
-
-    # study_logs シード
-    cur.execute("SELECT COUNT(*) FROM study_logs")
-    if cur.fetchone()[0] == 0:
-        seed_logs = []
-        for i in range(6, 0, -1):
-            past_date = (datetime.date.today() - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-            seed_logs.append((f"L-00{i}A", past_date, "数学I・A", "Focus Gold 2次関数 難問特訓", 2.5, 2.5, 1, 180))
-            seed_logs.append((f"L-00{i}B", past_date, "化学基礎", "モル濃度・溶液調製演習", 1.5, 1.5, 1, 120))
-            seed_logs.append((f"L-00{i}C", past_date, "英語", "英文解釈精読＆単語暗記", 1.0, 1.2, 1, 90))
-        
-        seed_logs.extend([
-            ("L-TODAY-1", today_str, "数学I・A", "【数学】2次関数 最大最小 応用演習 3問", 2.5, 2.5, 1, 150),
-            ("L-TODAY-2", today_str, "英語", "【英語】英文解釈クラシック＆鉄壁セクション演習", 1.5, 0.0, 0, 100),
-            ("L-TODAY-3", today_str, "化学基礎", "【化学】物質量・気体の法則 総合演習", 1.5, 0.0, 0, 120),
-            ("L-TODAY-4", today_str, "弱点特訓", "【復習】忘却曲線復習ドリル 2問", 0.5, 0.0, 0, 80),
-        ])
-        cur.executemany("INSERT INTO study_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", seed_logs)
-
-    # chat_history 初期対話シード
+    # チャット初期状態：正直なウェルカムメッセージ1通のみ（架空の生徒発言は入れない）
     cur.execute("SELECT COUNT(*) FROM chat_history")
     if cur.fetchone()[0] == 0:
-        seed_chats = [
-            ("assistant", "こんにちは！ソクラテスAIメンターです。松江北高校理数科での勉強や、医学部受験に向けたFocus Gold先取り学習の疑問など、何でも相談してください。まずは「自分がどこまで解けて、どこで手が止まったか」を教えてくださいね。", today_str),
-            ("user", "数学Iの2次関数で、$y = x^2 - 2ax + 1$ ($0 \\le x \\le 2$) の最大値を求めるとき、なぜ $a < 1$ と $a > 1$ で場合分けするのか、感覚的にしっくりきません…", today_str),
-            ("assistant", "良い疑問ですね！丸暗記ではなく感覚で納得したいという姿勢は、医学部数学で極めて重要です。\n\nでは質問です。下に凸の放物線において、頂点から「遠い」点ほど $y$ の値はどうなりますか？\nそして、定義域 $0 \\le x \\le 2$ のちょうど『真ん中（中心）』の値はいくつでしょうか？\n\nこの2つを組み合わせると、なぜ『1』が境界になるのか見えてきませんか？", today_str)
-        ]
-        cur.executemany("INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)", seed_chats)
+        cur.execute(
+            "INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
+            ("assistant", DEFAULT_WELCOME_CHAT, datetime.datetime.now().isoformat())
+        )
 
-    # exam_records シード
-    cur.execute("SELECT COUNT(*) FROM exam_records")
-    if cur.fetchone()[0] == 0:
-        seed_exams = [
-            ("高1 1学期期末テスト", "2026-07-08", 68.5, 62.0, 66.0, 65.5, "学年 12位 / 280人", "数学の計算精度が好調"),
-            ("第1回 駿台高1全国模試", "2026-08-25", 66.0, 63.5, 64.0, 64.5, "理数科 8位", "記述の論理展開に課題"),
-            ("高1 2学期中間テスト", "2026-10-15", 71.0, 65.0, 68.5, 68.2, "学年 6位 / 280人", "2次関数の先取りが奏功・医学部B判定到達"),
-        ]
-        cur.executemany("INSERT INTO exam_records (exam_name, date, math_dev, eng_dev, sci_dev, total_dev, school_rank, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", seed_exams)
-
-    # unit_progress (Focus Gold・理科 単元別マスター) シード
+    # 単元リスト：最初はすべて「未着手 ⚪」から本人が自分でチェックする設計
     cur.execute("SELECT COUNT(*) FROM unit_progress")
     if cur.fetchone()[0] == 0:
         seed_units = [
             # 数学I・A
-            ("数学I・A", "数と式・実数・集合と命題", "一通り完了 🔵", 1, today_str),
-            ("数学I・A", "2次関数（最大最小・場合分け）", "学習中 🟡", 0, today_str),
-            ("数学I・A", "2次方程式・2次不等式", "一通り完了 🔵", 1, today_str),
-            ("数学I・A", "図形と計量（三角比・正弦余弦定理）", "学習中 🟡", 0, today_str),
-            ("数学I・A", "場合の数と順列・組合せ", "一通り完了 🔵", 1, today_str),
-            ("数学I・A", "確率（条件付き確率・期待値）", "学習中 🟡", 0, today_str),
-            ("数学I・A", "図形の性質（チェバ・メネラウス・円）", "学習中 🟡", 0, today_str),
+            ("数学I・A", "数と式・実数・集合と命題", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "2次関数（最大最小・場合分け）", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "2次方程式・2次不等式", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "図形と計量（三角比・正弦余弦定理）", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "場合の数と順列・組合せ", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "確率（条件付き確率・期待値）", "未着手 ⚪", 0, today_str),
+            ("数学I・A", "図形の性質（チェバ・メネラウス・円）", "未着手 ⚪", 0, today_str),
             ("数学I・A", "データの分析・仮説検定", "未着手 ⚪", 0, today_str),
             # 数学II・B（先取り）
-            ("数学II・B 先取り", "式と証明・複素数と方程式", "学習中 🟡", 0, today_str),
+            ("数学II・B 先取り", "式と証明・複素数と方程式", "未着手 ⚪", 0, today_str),
             ("数学II・B 先取り", "図形と方程式（軌跡と領域）", "未着手 ⚪", 0, today_str),
             ("数学II・B 先取り", "三角関数（加法定理・合成）", "未着手 ⚪", 0, today_str),
             ("数学II・B 先取り", "指数関数・対数関数", "未着手 ⚪", 0, today_str),
@@ -281,355 +271,34 @@ def init_local_db():
             ("数学II・B 先取り", "数列（等差等比・漸化式・数学的帰納法）", "未着手 ⚪", 0, today_str),
             ("数学II・B 先取り", "ベクトル（平面・空間ベクトル）", "未着手 ⚪", 0, today_str),
             # 物理基礎
-            ("物理基礎", "速度・等加速度直線運動", "Focus Goldマスター 🎓", 1, today_str),
-            ("物理基礎", "落体の運動（自由落下・投射）", "一通り完了 🔵", 1, today_str),
-            ("物理基礎", "力のつりあい・作用反作用", "一通り完了 🔵", 1, today_str),
-            ("物理基礎", "運動の法則（運動方程式 ma=F）", "学習中 🟡", 0, today_str),
-            ("物理基礎", "摩擦力・斜面上の物体の運動", "学習中 🟡", 0, today_str),
-            ("物理基礎", "圧力・浮力・気体の圧力", "学習中 🟡", 0, today_str),
+            ("物理基礎", "速度・等加速度直線運動", "未着手 ⚪", 0, today_str),
+            ("物理基礎", "落体の運動（自由落下・投射）", "未着手 ⚪", 0, today_str),
+            ("物理基礎", "力のつりあい・作用反作用", "未着手 ⚪", 0, today_str),
+            ("物理基礎", "運動の法則（運動方程式 ma=F）", "未着手 ⚪", 0, today_str),
+            ("物理基礎", "摩擦力・斜面上の物体の運動", "未着手 ⚪", 0, today_str),
+            ("物理基礎", "圧力・浮力・気体の圧力", "未着手 ⚪", 0, today_str),
             ("物理基礎", "仕事と力学的エネルギー保存則", "未着手 ⚪", 0, today_str),
             # 化学基礎
-            ("化学基礎", "物質の分類・原子の構造・周期表", "Focus Goldマスター 🎓", 1, today_str),
-            ("化学基礎", "化学結合（イオン・共有・金属）と結晶", "一通り完了 🔵", 1, today_str),
-            ("化学基礎", "物質量（mol）とアボガドロ定数", "学習中 🟡", 0, today_str),
-            ("化学基礎", "溶液の濃度（質量パーセント・モル濃度）", "学習中 🟡", 0, today_str),
-            ("化学基礎", "化学反応式と量的関係計算", "学習中 🟡", 0, today_str),
+            ("化学基礎", "物質の分類・原子の構造・周期表", "未着手 ⚪", 0, today_str),
+            ("化学基礎", "化学結合（イオン・共有・金属）と結晶", "未着手 ⚪", 0, today_str),
+            ("化学基礎", "物質量（mol）とアボガドロ定数", "未着手 ⚪", 0, today_str),
+            ("化学基礎", "溶液の濃度（質量パーセント・モル濃度）", "未着手 ⚪", 0, today_str),
+            ("化学基礎", "化学反応式と量的関係計算", "未着手 ⚪", 0, today_str),
             ("化学基礎", "酸・塩基の定義とpH・中和滴定", "未着手 ⚪", 0, today_str),
             ("化学基礎", "酸化還元反応と酸化数", "未着手 ⚪", 0, today_str),
         ]
-        cur.executemany("INSERT INTO unit_progress (subject, unit_name, status, focus_gold_ok, updated_at) VALUES (?, ?, ?, ?, ?)", seed_units)
-
-    conn.commit()
-    conn.close()
-
-init_local_db()
-
-def local_get_study_logs() -> pd.DataFrame:
-    conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM study_logs ORDER BY date ASC, log_id ASC", conn)
-    conn.close()
-    df["completed"] = df["completed"].astype(bool)
-    return df
-
-def local_update_task_completed(log_id: str, completed: bool):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("UPDATE study_logs SET completed = ? WHERE log_id = ?", (1 if completed else 0, log_id))
-    conn.commit()
-    conn.close()
-
-def local_set_today_plan_tasks(tasks: list[dict]):
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM study_logs WHERE date = ? AND completed = 0", (today_str,))
-    for i, t in enumerate(tasks):
-        log_id = f"L-PLAN-{i+1}"
-        cur.execute("INSERT OR REPLACE INTO study_logs VALUES (?, ?, ?, ?, ?, 0.0, 0, ?)",
-                    (log_id, today_str, t["subject"], t["task_name"], t["hours"], t["exp"]))
-    conn.commit()
-    conn.close()
-
-def local_get_meta(key: str, default: str = "") -> str:
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
-    row = cur.fetchone()
-    conn.close()
-    return row["value"] if row else default
-
-def local_set_meta(key: str, value: str):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)", (key, str(value)))
-    conn.commit()
-    conn.close()
-
-def local_get_streak_days() -> int:
-    val = local_get_meta("streak_days", "28")
-    try:
-        return int(val)
-    except ValueError:
-        return 28
-
-def local_checkout_today(note: str, feedback: str) -> int:
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    last_date = local_get_meta("last_checkout_date", "")
-    current_streak = local_get_streak_days()
-    
-    if last_date != today_str:
-        current_streak += 1
-        local_set_meta("streak_days", str(current_streak))
-        local_set_meta("last_checkout_date", today_str)
-        
-    local_set_meta("today_checkout_note", note)
-    local_set_meta("today_checkout_feedback", feedback)
-    return current_streak
-
-def local_get_weakness_db() -> pd.DataFrame:
-    conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM weakness_db", conn)
-    conn.close()
-    return df
-
-def local_evaluate_weakness_review(weakness_id: str, rating: str) -> tuple[int, int, str]:
-    """
-    エビングハウス忘却曲線に基づき復習間隔・保持率・EXPを自動再計算してDB更新
-    戻り値: (next_interval, next_retention, message)
-    """
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM weakness_db WHERE id = ?", (weakness_id,))
-    row = cur.fetchone()
-    if not row:
-        conn.close()
-        return 1, 50, "問題が見つかりません"
-
-    current_interval = row["interval_days"] or 1
-    current_retention = row["retention_rate"] or 50
-    topic_name = row["topic"] or "復習問題"
-    
-    stages = [1, 3, 7, 14, 30]
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-
-    if rating == "perfect": # 🟢 完璧に解けた
-        # 次のステージへ延伸
-        if current_interval in stages:
-            idx = stages.index(current_interval)
-            next_interval = stages[min(idx + 1, len(stages) - 1)]
-        else:
-            next_interval = current_interval * 2
-            
-        next_retention = min(current_retention + 25, 95)
-        status = "完全定着マスター 🎓" if current_interval >= 30 else "復習待ち"
-        exp_gain = 120
-        msg = f"🎉 完璧！自力でクリア！次回の復習は【{next_interval}日後】です（+{exp_gain} EXP）"
-
-    elif rating == "good": # 🟡 ギリギリ / ヒント見た
-        next_interval = current_interval # 間隔維持
-        next_retention = max(current_retention, 65)
-        status = "復習待ち"
-        exp_gain = 60
-        msg = f"👍 定着確認！間隔【{next_interval}日】を維持してもう一度定着させます（+{exp_gain} EXP）"
-
-    else: # 🔴 解けなかった
-        next_interval = 1 # 1日後に即座にリセット
-        next_retention = 35
-        status = "要復習 🚨"
-        exp_gain = 30
-        msg = f"💪 復習した努力を評価！忘れないよう【明日（1日後）】に再出題します（+{exp_gain} EXP）"
-
-    # weakness_db の更新
-    cur.execute(
-        "UPDATE weakness_db SET interval_days = ?, retention_rate = ?, status = ?, last_reviewed = ? WHERE id = ?",
-        (next_interval, next_retention, status, today_str, weakness_id)
-    )
-    
-    # 獲得EXPを study_logs に追加記録
-    exp_log_id = f"L-EXP-{weakness_id}-{datetime.datetime.now().strftime('%H%M%S')}"
-    cur.execute(
-        "INSERT OR REPLACE INTO study_logs VALUES (?, ?, '復習特訓', ?, 0.25, 0.25, 1, ?)",
-        (exp_log_id, today_str, f"【忘却復習】{topic_name}", exp_gain)
-    )
-    
-    conn.commit()
-    conn.close()
-    return next_interval, next_retention, msg
-
-def local_mark_weakness_reviewed(weakness_id: str):
-    """旧関数互換"""
-    local_evaluate_weakness_review(weakness_id, "perfect")
-
-def local_add_weakness_record(data: dict) -> str:
-    """スマホ写真OCRから直接weakness_dbに新規登録"""
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM weakness_db")
-    cnt = cur.fetchone()[0]
-    new_id = f"W-{cnt+101}"
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    cur.execute(
-        "INSERT INTO weakness_db VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            new_id,
-            data.get("subject", "数学I・A"),
-            data.get("unit", "未分類単元"),
-            data.get("topic", "スマホ撮影問題"),
-            data.get("miss_reason", "誤答分析"),
-            data.get("hint", "定義に立ち返って考えよう"),
-            data.get("interval_days", 1),
-            today_str,
-            data.get("retention_rate", 50),
-            "復習待ち"
+        cur.executemany(
+            "INSERT INTO unit_progress (subject, unit_name, status, focus_gold_ok, updated_at) VALUES (?, ?, ?, ?, ?)",
+            seed_units
         )
-    )
-    conn.commit()
-    conn.close()
-    return new_id
 
-def local_get_target_roadmap() -> pd.DataFrame:
-    conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM target_roadmap", conn)
-    conn.close()
-    return df
-
-def local_get_chat_history() -> list[dict]:
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT role, content FROM chat_history ORDER BY id ASC")
-    rows = cur.fetchall()
-    conn.close()
-    return [{"role": r["role"], "content": r["content"]} for r in rows]
-
-def local_add_chat_message(role: str, content: str):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
-                (role, content, datetime.datetime.now().isoformat()))
     conn.commit()
     conn.close()
 
-def local_get_exam_records() -> pd.DataFrame:
-    conn = get_db_connection()
-    df = pd.read_sql_query("SELECT * FROM exam_records ORDER BY date ASC", conn)
-    conn.close()
-    return df
-
-def local_add_exam_record(exam_name: str, date_str: str, math_dev: float, eng_dev: float, sci_dev: float, total_dev: float, school_rank: str, memo: str):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO exam_records (exam_name, date, math_dev, eng_dev, sci_dev, total_dev, school_rank, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (exam_name, date_str, math_dev, eng_dev, sci_dev, total_dev, school_rank, memo)
-    )
-    conn.commit()
-    conn.close()
-
-def local_get_unit_progress(subject: str = None) -> pd.DataFrame:
-    conn = get_db_connection()
-    if subject:
-        df = pd.read_sql_query("SELECT * FROM unit_progress WHERE subject = ? ORDER BY id ASC", conn, params=(subject,))
-    else:
-        df = pd.read_sql_query("SELECT * FROM unit_progress ORDER BY id ASC", conn)
-    conn.close()
-    if not df.empty and "focus_gold_ok" in df.columns:
-        df["focus_gold_ok"] = df["focus_gold_ok"].astype(bool)
-    return df
-
-def local_update_unit_progress(unit_id: int, status: str, focus_gold_ok: bool):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    cur.execute(
-        "UPDATE unit_progress SET status = ?, focus_gold_ok = ?, updated_at = ? WHERE id = ?",
-        (status, 1 if focus_gold_ok else 0, today_str, unit_id)
-    )
-    conn.commit()
-    conn.close()
-
-def local_add_unit_progress(subject: str, unit_name: str, status: str = "未着手 ⚪", focus_gold_ok: bool = False):
-    conn = get_db_connection()
-    cur = conn.cursor()
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    cur.execute(
-        "INSERT INTO unit_progress (subject, unit_name, status, focus_gold_ok, updated_at) VALUES (?, ?, ?, ?, ?)",
-        (subject, unit_name, status, 1 if focus_gold_ok else 0, today_str)
-    )
-    conn.commit()
-    conn.close()
-
-# ==========================================
-# Gemini API モジュール
-# ==========================================
-
-def get_gemini_api_key() -> str:
-    if "gemini_api_key" in st.session_state and st.session_state["gemini_api_key"]:
-        return st.session_state["gemini_api_key"]
-    if os.environ.get("GEMINI_API_KEY"):
-        return os.environ.get("GEMINI_API_KEY")
-    try:
-        if hasattr(st, "secrets") and "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        pass
-    return ""
-
-def call_gemini(prompt: str, system_instruction: str = None) -> str:
-    api_key = get_gemini_api_key()
-    if not api_key or not HAS_GENAI:
-        return None
-    try:
-        genai.configure(api_key=api_key)
-        target_model = st.session_state.get("selected_gemini_model", "gemini-3.6-flash")
-        model_candidates = [target_model, "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro", "gemini-2.0-flash", "gemini-1.5-flash"]
-        for m_name in model_candidates:
-            try:
-                model = genai.GenerativeModel(
-                    model_name=m_name,
-                    system_instruction=system_instruction
-                )
-                resp = model.generate_content(prompt)
-                return resp.text
-            except Exception:
-                continue
-        return None
-    except Exception as e:
-        st.error(f"Gemini API 呼び出しエラー: {e}")
-        return None
-
-def analyze_image_with_gemini_py(image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[dict, bool]:
-    """
-    スマホで撮影した問題写真から Gemini 3.6 Flash が直接OCR・誤答解析
-    戻り値: (解析結果dict, 実際のAPI呼び出しに成功したかbool)
-    """
-    api_key = get_gemini_api_key()
-    if not api_key or not HAS_GENAI:
-        return None, False
-    try:
-        genai.configure(api_key=api_key)
-        target_model = st.session_state.get("selected_gemini_model", "gemini-3.6-flash")
-        model = genai.GenerativeModel(model_name=target_model)
-        
-        prompt = """
-        あなたは松江北高校 理数科（高校1年生）の医学部受験指導責任者です。
-        添付された画像は、生徒がスマホで撮影した「問題用紙・Focus Gold・ノート・答案」です。
-        画像を精密に読み取り、以下の判定・解析を行ってください。
-
-        【重要判定ルール】
-        もし画像が勉強のプリント・問題集・ノート・答案ではなく、人物の顔写真や風景、無関係な物体である場合は、
-        必ず {"is_study_material": false, "message": "画像内に勉強の問題や手書き答案が見当たりません。問題集やプリントの写真を撮影してください。"} とだけ出力してください。
-
-        【勉強の問題・答案の場合の出力JSONフォーマット】
-        {
-          "is_study_material": true,
-          "subject": "科目名（数学I・A、化学基礎、物理基礎、英語 など）",
-          "unit": "単元名（例: 2次関数と不等式、物質量と化学反応式、運動の法則 など）",
-          "topic": "具体的な論点・問題テーマ（例: 文字定数を含む2次関数の最大最小）",
-          "miss_reason": "生徒が間違えた具体的な原因・計算ミスや思考の盲点",
-          "hint": "ソクラテス的に本質を自力で気付かせるための着眼点ヒント",
-          "focus_gold_ref": "Focus Goldまたは教科書の該当例題・類題目安（例: Focus Gold 数I 例題64〜68）",
-          "interval_days": 1,
-          "retention_rate": 50
-        }
-        """
-        image_part = {
-            "mime_type": mime_type,
-            "data": image_bytes
-        }
-        response = model.generate_content([prompt, image_part])
-        clean_text = re.sub(r"^```json\s*", "", response.text.strip())
-        clean_text = re.sub(r"\s*```$", "", clean_text)
-        return json.loads(clean_text), True
-    except Exception as e:
-        st.error(f"画像OCR解析エラー: {e}")
-        return None, False
-
-# ==========================================
-# Googleスプレッドシート連携（フォールバック）
-# ==========================================
 
 @st.cache_resource
 def get_gspread_client():
+    """サービスアカウント認証で gspread クライアントを返す（未設定時は None）。"""
     try:
         if hasattr(st, "secrets") and "gcp_service_account" in st.secrets:
             creds_info = dict(st.secrets["gcp_service_account"])
@@ -653,131 +322,915 @@ def get_gspread_client():
                 pass
     return None
 
+
 def get_spreadsheet(sheet_id: str = None):
+    """接続済みの Google スプレッドシートオブジェクトを返す。"""
     client = get_gspread_client()
     if client is None:
         return None
     target_id = sheet_id or st.session_state.get("spreadsheet_id", DEFAULT_SPREADSHEET_ID)
+    if not target_id:
+        return None
     try:
         return client.open_by_key(target_id)
     except Exception:
         return None
 
-def fetch_sheet_data(sheet_name: str) -> tuple[pd.DataFrame, bool]:
+
+def sync_table_to_sheet(table_name: str):
+    """指定した SQLite テーブルの内容を Google スプレッドシートの同名シートへ保存同期する。"""
+    sh = get_spreadsheet()
+    if sh is None or table_name not in ALL_SYNC_TABLES:
+        return False
+    try:
+        conn = get_db_connection()
+        df = pd.read_sql_query(f"SELECT * FROM {table_name}", conn)
+        conn.close()
+
+        try:
+            ws = sh.worksheet(table_name)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=table_name, rows=max(len(df) + 20, 100), cols=max(len(df.columns) + 2, 12))
+
+        if df.empty:
+            headers = list(df.columns)
+            ws.clear()
+            if headers:
+                ws.update([headers])
+        else:
+            clean_df = df.fillna("")
+            values = [clean_df.columns.tolist()] + clean_df.astype(str).values.tolist()
+            ws.clear()
+            ws.update(values)
+        return True
+    except Exception:
+        return False
+
+
+def pull_sheets_to_sqlite(force: bool = False) -> tuple[bool, int]:
+    """Google スプレッドシートに保存されているデータをローカル SQLite へ復元同期する。"""
     sh = get_spreadsheet()
     if sh is None:
-        if sheet_name == "target_roadmap":
-            return local_get_target_roadmap(), False
-        elif sheet_name == "weakness_db":
-            return local_get_weakness_db(), False
-        elif sheet_name == "study_logs":
-            return local_get_study_logs(), False
-        return pd.DataFrame(), False
+        return False, 0
 
+    synced_count = 0
+    conn = get_db_connection()
     try:
-        worksheet = sh.worksheet(sheet_name)
-        records = worksheet.get_all_records()
-        if records:
-            return pd.DataFrame(records), True
-        else:
-            return local_get_study_logs(), True
+        for table_name in ALL_SYNC_TABLES:
+            try:
+                ws = sh.worksheet(table_name)
+                records = ws.get_all_records()
+            except Exception:
+                continue
+
+            if not records:
+                continue
+
+            df_remote = pd.DataFrame(records)
+            if df_remote.empty:
+                continue
+
+            cur = conn.cursor()
+            cur.execute(f"DELETE FROM {table_name}")
+            cols = [c for c in df_remote.columns if c]
+            placeholders = ", ".join(["?"] * len(cols))
+            col_list = ", ".join(cols)
+            rows = [tuple(row[c] for c in cols) for _, row in df_remote.iterrows()]
+            cur.executemany(f"INSERT INTO {table_name} ({col_list}) VALUES ({placeholders})", rows)
+            synced_count += 1
+        conn.commit()
     except Exception:
-        if sheet_name == "target_roadmap":
-            return local_get_target_roadmap(), False
-        elif sheet_name == "weakness_db":
-            return local_get_weakness_db(), False
-        elif sheet_name == "study_logs":
-            return local_get_study_logs(), False
-        return pd.DataFrame(), False
+        conn.close()
+        return False, synced_count
+    conn.close()
+    return synced_count > 0 or force, synced_count
+
+
+init_local_db()
+
+# Googleスプレッドシートが接続されている場合はセッション初回のみクラウドデータを復元
+if not st.session_state.get("sheets_initialized", False):
+    if get_spreadsheet() is not None:
+        pull_sheets_to_sqlite()
+    st.session_state["sheets_initialized"] = True
+
 
 # ==========================================
-# サイドバー: 設定 & プロファイル & NotebookLM
+# データ操作関数（SQLite + クラウド同期）
+# ==========================================
+
+def local_get_study_logs() -> pd.DataFrame:
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM study_logs ORDER BY date ASC, log_id ASC", conn)
+    conn.close()
+    if not df.empty and "completed" in df.columns:
+        df["completed"] = df["completed"].astype(int).astype(bool)
+    return df
+
+
+def local_update_task_completed(log_id: str, completed: bool):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    actual = 0.0
+    cur.execute("SELECT target_hours FROM study_logs WHERE log_id = ?", (log_id,))
+    row = cur.fetchone()
+    if row and completed:
+        actual = float(row["target_hours"] or 0.0)
+    cur.execute(
+        "UPDATE study_logs SET completed = ?, actual_hours = ? WHERE log_id = ?",
+        (1 if completed else 0, actual, log_id)
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("study_logs")
+
+
+def local_add_single_task(subject: str, task_name: str, hours: float, exp: int = 80):
+    """今日のタスクを1件だけ素早く追加する。"""
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    ts = datetime.datetime.now().strftime("%H%M%S%f")[:10]
+    log_id = f"L-QUICK-{today_str}-{ts}"
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO study_logs VALUES (?, ?, ?, ?, ?, 0.0, 0, ?)",
+        (log_id, today_str, subject, task_name, float(hours), int(exp))
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("study_logs")
+
+
+def local_delete_task(log_id: str):
+    """タスクを1件削除する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM study_logs WHERE log_id = ?", (log_id,))
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("study_logs")
+
+
+def local_set_today_plan_tasks(tasks: list[dict]):
+    """今日の未完了プランを置き換え、日付入り一意IDで過去日の完了ログを上書きしない。"""
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    ts = datetime.datetime.now().strftime("%H%M%S")
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM study_logs WHERE date = ? AND completed = 0", (today_str,))
+    for i, t in enumerate(tasks):
+        log_id = f"L-PLAN-{today_str}-{ts}-{i+1}"
+        cur.execute(
+            "INSERT INTO study_logs VALUES (?, ?, ?, ?, ?, 0.0, 0, ?)",
+            (log_id, today_str, t["subject"], t["task_name"], float(t["hours"]), int(t["exp"]))
+        )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("study_logs")
+
+
+def local_get_meta(key: str, default: str = "") -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
+    row = cur.fetchone()
+    conn.close()
+    return str(row["value"]) if row else default
+
+
+def local_set_meta(key: str, value: str, sync: bool = True):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)", (key, str(value)))
+    conn.commit()
+    conn.close()
+    if sync:
+        sync_table_to_sheet("app_meta")
+
+
+def local_get_streak_days() -> int:
+    """連続学習日数を返す（初期値は0。前日または今日にチェックアウト済みなら継続）。"""
+    val = local_get_meta("streak_days", "0")
+    last_date = local_get_meta("last_checkout_date", "")
+    try:
+        streak = int(val)
+    except ValueError:
+        return 0
+    if not last_date:
+        return 0
+    today = datetime.date.today()
+    try:
+        last_dt = datetime.datetime.strptime(last_date, "%Y-%m-%d").date()
+        if (today - last_dt).days > 1:
+            return 0
+    except ValueError:
+        pass
+    return streak
+
+
+def local_checkout_today(note: str, feedback: str) -> int:
+    """夜のチェックアウトを記録し、連続日数を更新する。"""
+    today = datetime.date.today()
+    today_str = today.strftime("%Y-%m-%d")
+    last_date = local_get_meta("last_checkout_date", "")
+    current_streak = local_get_streak_days()
+
+    if last_date != today_str:
+        if last_date:
+            try:
+                last_dt = datetime.datetime.strptime(last_date, "%Y-%m-%d").date()
+                current_streak = current_streak + 1 if (today - last_dt).days == 1 else 1
+            except ValueError:
+                current_streak = 1
+        else:
+            current_streak = 1
+        local_set_meta("streak_days", str(current_streak), sync=False)
+        local_set_meta("last_checkout_date", today_str, sync=False)
+
+    local_set_meta("today_checkout_note", note, sync=False)
+    local_set_meta("today_checkout_feedback", feedback, sync=True)
+    return current_streak
+
+
+def local_get_weakness_db() -> pd.DataFrame:
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM weakness_db", conn)
+    conn.close()
+    return df
+
+
+def compute_next_review_info(row: pd.Series) -> tuple[bool, int]:
+    """(今日復習対象かどうか, 次回復習までの残日数) を返す。"""
+    status = str(row.get("status", ""))
+    if "完全定着マスター" in status:
+        return False, 999
+    if "要復習" in status:
+        return True, 0
+    interval_days = int(row.get("interval_days") or 1)
+    last_reviewed = str(row.get("last_reviewed") or "")
+    try:
+        last_dt = datetime.datetime.strptime(last_reviewed, "%Y-%m-%d").date()
+        next_dt = last_dt + datetime.timedelta(days=interval_days)
+        days_until = (next_dt - datetime.date.today()).days
+        return days_until <= 0, days_until
+    except ValueError:
+        return True, 0
+
+
+def local_evaluate_weakness_review(weakness_id: str, rating: str) -> tuple[int, int, str]:
+    """エビングハウス忘却曲線に基づき復習間隔・保持率・EXPを再計算してDB更新する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM weakness_db WHERE id = ?", (weakness_id,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return 1, 50, "問題が見つかりません"
+
+    current_interval = int(row["interval_days"] or 1)
+    current_retention = int(row["retention_rate"] or 50)
+    topic_name = row["topic"] or "復習問題"
+
+    stages = [1, 3, 7, 14, 30]
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+
+    if rating == "perfect":
+        if current_interval in stages:
+            idx = stages.index(current_interval)
+            next_interval = stages[min(idx + 1, len(stages) - 1)]
+        else:
+            next_interval = min(current_interval * 2, 30)
+        next_retention = min(current_retention + 25, 95)
+        status = "完全定着マスター 🎓" if current_interval >= 30 else "復習待ち"
+        exp_gain = 120
+        msg = (
+            f"🎉 完全定着マスターに認定！（+{exp_gain} EXP）"
+            if status == "完全定着マスター 🎓"
+            else f"🎉 完璧！次回の復習は【{next_interval}日後】です（+{exp_gain} EXP）"
+        )
+    elif rating == "good":
+        next_interval = current_interval
+        next_retention = max(current_retention, 65)
+        status = "復習待ち"
+        exp_gain = 60
+        msg = f"👍 定着確認！間隔【{next_interval}日】後に再出題します（+{exp_gain} EXP）"
+    else:
+        next_interval = 1
+        next_retention = 35
+        status = "要復習 🚨"
+        exp_gain = 30
+        msg = f"💪 復習した努力を評価！明日（1日後）にもう一度出題します（+{exp_gain} EXP）"
+
+    cur.execute(
+        "UPDATE weakness_db SET interval_days = ?, retention_rate = ?, status = ?, last_reviewed = ? WHERE id = ?",
+        (next_interval, next_retention, status, today_str, weakness_id)
+    )
+
+    exp_log_id = f"L-EXP-{weakness_id}-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
+    cur.execute(
+        "INSERT INTO study_logs VALUES (?, ?, '復習特訓', ?, 0.25, 0.25, 1, ?)",
+        (exp_log_id, today_str, f"【忘却復習】{topic_name}", exp_gain)
+    )
+
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("weakness_db")
+    sync_table_to_sheet("study_logs")
+    return next_interval, next_retention, msg
+
+
+def local_add_weakness_record(data: dict) -> str:
+    """重複しない連番IDを採番して weakness_db に新規登録する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id FROM weakness_db")
+    existing_ids = [r["id"] for r in cur.fetchall()]
+    max_num = 100
+    for wid in existing_ids:
+        m = re.search(r"(\d+)$", str(wid))
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    new_id = f"W-{max_num + 1}"
+
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    cur.execute(
+        "INSERT INTO weakness_db VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_id,
+            data.get("subject", "数学I・A"),
+            data.get("unit", "未分類単元"),
+            data.get("topic", "問題メモ"),
+            data.get("miss_reason", "誤答ポイント"),
+            data.get("hint", "定義に立ち返って考えよう"),
+            int(data.get("interval_days", 1)),
+            data.get("last_reviewed", today_str),
+            int(data.get("retention_rate", 50)),
+            data.get("status", "復習待ち"),
+        )
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("weakness_db")
+    return new_id
+
+
+def local_delete_weakness_record(weakness_id: str):
+    """弱点レコードを1件削除する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM weakness_db WHERE id = ?", (weakness_id,))
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("weakness_db")
+
+
+def local_get_target_roadmap() -> pd.DataFrame:
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM target_roadmap ORDER BY target_date ASC, id ASC", conn)
+    conn.close()
+    return df
+
+
+def local_add_roadmap_item(category: str, title: str, target_date: str, progress_or_score: str, memo: str):
+    """テスト予定・試験範囲目標を target_roadmap に追加する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO target_roadmap (category, title, target_date, progress_or_score, memo) VALUES (?, ?, ?, ?, ?)",
+        (category, title, target_date, progress_or_score, memo)
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("target_roadmap")
+
+
+def local_delete_roadmap_item(item_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM target_roadmap WHERE id = ?", (item_id,))
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("target_roadmap")
+
+
+def local_get_chat_history() -> list[dict]:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT role, content FROM chat_history ORDER BY id ASC")
+    rows = cur.fetchall()
+    conn.close()
+    return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+
+def local_add_chat_message(role: str, content: str):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
+        (role, content, datetime.datetime.now().isoformat())
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("chat_history")
+
+
+def local_clear_chat_history():
+    """チャット履歴を初期化し、最初の挨拶だけ残す。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM chat_history")
+    cur.execute(
+        "INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
+        ("assistant", DEFAULT_WELCOME_CHAT, datetime.datetime.now().isoformat())
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("chat_history")
+
+
+def local_get_exam_records() -> pd.DataFrame:
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT * FROM exam_records ORDER BY date ASC", conn)
+    conn.close()
+    return df
+
+
+def local_add_exam_record(exam_name: str, date_str: str, math_dev: float, eng_dev: float, sci_dev: float, total_dev: float, school_rank: str, memo: str):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO exam_records (exam_name, date, math_dev, eng_dev, sci_dev, total_dev, school_rank, memo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (exam_name, date_str, math_dev, eng_dev, sci_dev, total_dev, school_rank, memo)
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("exam_records")
+
+
+def local_delete_exam_record(exam_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM exam_records WHERE id = ?", (exam_id,))
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("exam_records")
+
+
+def local_get_unit_progress(subject: str = None) -> pd.DataFrame:
+    conn = get_db_connection()
+    if subject:
+        df = pd.read_sql_query("SELECT * FROM unit_progress WHERE subject = ? ORDER BY id ASC", conn, params=(subject,))
+    else:
+        df = pd.read_sql_query("SELECT * FROM unit_progress ORDER BY id ASC", conn)
+    conn.close()
+    if not df.empty and "focus_gold_ok" in df.columns:
+        df["focus_gold_ok"] = df["focus_gold_ok"].astype(int).astype(bool)
+    return df
+
+
+def local_update_unit_progress(unit_id: int, status: str, focus_gold_ok: bool):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    cur.execute(
+        "UPDATE unit_progress SET status = ?, focus_gold_ok = ?, updated_at = ? WHERE id = ?",
+        (status, 1 if focus_gold_ok else 0, today_str, unit_id)
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("unit_progress")
+
+
+def local_add_unit_progress(subject: str, unit_name: str, status: str = "未着手 ⚪", focus_gold_ok: bool = False):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    cur.execute(
+        "INSERT INTO unit_progress (subject, unit_name, status, focus_gold_ok, updated_at) VALUES (?, ?, ?, ?, ?)",
+        (subject, unit_name, status, 1 if focus_gold_ok else 0, today_str)
+    )
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("unit_progress")
+
+
+def local_seed_demo_data():
+    """体験用のサンプルデータを挿入する（本人が試したいときだけ明示的に呼ぶ）。"""
+    today = datetime.date.today()
+    today_str = today.strftime("%Y-%m-%d")
+    conn = get_db_connection()
+    cur = conn.cursor()
+
+    cur.execute("SELECT COUNT(*) FROM weakness_db")
+    if cur.fetchone()[0] == 0:
+        demo_w = [
+            (
+                "W-101", "数学I・A", "2次関数・不等式",
+                "【サンプル】文字定数を含む2次関数の最大・最小（場合分け）",
+                "軸 x = a が区間の外か中かの境界で、等号の付け方を迷った",
+                "放物線の軸と定義域の中心 (p+q)/2 の位置関係を簡単な図で描いてみよう",
+                1, (today - datetime.timedelta(days=1)).strftime("%Y-%m-%d"), 50, "復習待ち"
+            ),
+            (
+                "W-102", "化学基礎", "物質量・化学反応式",
+                "【サンプル】過不足のある化学反応式のモル計算",
+                "反応前・変化量・反応後の3段表で係数の比を掛け忘れた",
+                "係数比＝反応する mol の比。質量(g)や体積(L)をまず mol に直す",
+                3, (today - datetime.timedelta(days=3)).strftime("%Y-%m-%d"), 45, "復習待ち"
+            ),
+        ]
+        cur.executemany("INSERT INTO weakness_db VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", demo_w)
+
+    cur.execute("SELECT COUNT(*) FROM study_logs")
+    if cur.fetchone()[0] == 0:
+        demo_logs = [
+            (f"L-DEMO-{today_str}-1", today_str, "数学I・A", "【サンプル】Focus Gold 2次関数 2問", 1.0, 0.0, 0, 100),
+            (f"L-DEMO-{today_str}-2", today_str, "化学基礎", "【サンプル】学校プリントのモル計算復習", 0.5, 0.0, 0, 60),
+        ]
+        cur.executemany("INSERT INTO study_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", demo_logs)
+
+    conn.commit()
+    conn.close()
+    sync_table_to_sheet("weakness_db")
+    sync_table_to_sheet("study_logs")
+
+
+def local_reset_all_user_data():
+    """自分の記録（ログ・弱点・チャット・成績・メタ・単元進捗）を完全初期化する。"""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    for tbl in ["study_logs", "weakness_db", "chat_history", "app_meta", "exam_records"]:
+        cur.execute(f"DELETE FROM {tbl}")
+    cur.execute("UPDATE unit_progress SET status = '未着手 ⚪', focus_gold_ok = 0")
+    cur.execute(
+        "INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
+        ("assistant", DEFAULT_WELCOME_CHAT, datetime.datetime.now().isoformat())
+    )
+    conn.commit()
+    conn.close()
+    for tbl in ["study_logs", "weakness_db", "chat_history", "app_meta", "exam_records", "unit_progress"]:
+        sync_table_to_sheet(tbl)
+
+
+def export_all_data_json() -> str:
+    """全テーブルの内容をJSON文字列として書き出す。"""
+    conn = get_db_connection()
+    payload = {"exported_at": datetime.datetime.now().isoformat(), "tables": {}}
+    for tbl in ALL_SYNC_TABLES:
+        df = pd.read_sql_query(f"SELECT * FROM {tbl}", conn)
+        payload["tables"][tbl] = df.to_dict(orient="records")
+    conn.close()
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def import_all_data_json(json_str: str) -> tuple[bool, str]:
+    """JSONバックアップから全テーブルを復元する。"""
+    try:
+        payload = json.loads(json_str)
+        tables = payload.get("tables", {})
+        if not isinstance(tables, dict) or not tables:
+            return False, "有効なバックアップデータが見つかりませんでした。"
+        conn = get_db_connection()
+        cur = conn.cursor()
+        for tbl in ALL_SYNC_TABLES:
+            if tbl not in tables:
+                continue
+            rows = tables[tbl]
+            cur.execute(f"DELETE FROM {tbl}")
+            if rows:
+                cols = list(rows[0].keys())
+                placeholders = ", ".join(["?"] * len(cols))
+                col_list = ", ".join(cols)
+                vals = [tuple(r.get(c) for c in cols) for r in rows]
+                cur.executemany(f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})", vals)
+        conn.commit()
+        conn.close()
+        for tbl in tables:
+            sync_table_to_sheet(tbl)
+        return True, "バックアップからデータを復元しました！"
+    except Exception as e:
+        return False, f"復元に失敗しました: {e}"
+
+
+# ==========================================
+# Gemini API モジュール（モデルフォールバック＆エラー可視化）
+# ==========================================
+
+def get_gemini_api_key() -> str:
+    if st.session_state.get("gemini_api_key"):
+        return st.session_state["gemini_api_key"]
+    if os.environ.get("GEMINI_API_KEY"):
+        return os.environ["GEMINI_API_KEY"]
+    try:
+        if hasattr(st, "secrets") and "GEMINI_API_KEY" in st.secrets:
+            return st.secrets["GEMINI_API_KEY"]
+    except Exception:
+        pass
+    return ""
+
+
+def get_model_fallback_list() -> list[str]:
+    """選択モデルを先頭に、利用可能候補モデルを重複なしで並べる。"""
+    target_model = st.session_state.get("selected_gemini_model", "gemini-3.6-flash")
+    base = [
+        target_model,
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gemini-1.5-flash",
+        "gemini-3.1-pro",
+    ]
+    seen = set()
+    ordered = []
+    for m in base:
+        if m and m not in seen:
+            seen.add(m)
+            ordered.append(m)
+    return ordered
+
+
+def call_gemini(contents, system_instruction: Optional[str] = None, json_mode: bool = False) -> tuple[Optional[str], Optional[str]]:
+    """
+    テキストまたは画像＋テキストのマルチモーダル入力で Gemini API を呼び出す。
+    戻り値: (成功時の応答テキスト, 失敗時のエラーメッセージ)
+    """
+    api_key = get_gemini_api_key()
+    if not api_key:
+        return None, "Gemini APIキーが未設定です。"
+    if not HAS_GENAI:
+        return None, "google-generativeai ライブラリが読み込めません。"
+
+    genai.configure(api_key=api_key)
+    last_error = None
+    gen_config = {"response_mime_type": "application/json"} if json_mode else None
+
+    for m_name in get_model_fallback_list():
+        try:
+            model = genai.GenerativeModel(
+                model_name=m_name,
+                system_instruction=system_instruction,
+                generation_config=gen_config
+            )
+            resp = model.generate_content(contents)
+            if resp and getattr(resp, "text", None):
+                return resp.text, None
+        except Exception as e:
+            last_error = str(e)
+            continue
+
+    return None, last_error or "AIからの応答が空でした。"
+
+
+def analyze_image_with_gemini_py(image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[Optional[dict], bool, Optional[str]]:
+    """
+    スマホ撮影写真から問題をOCR・誤答解析する。
+    戻り値: (解析dict, APIが実際に動いたかbool, エラー文字列)
+    """
+    api_key = get_gemini_api_key()
+    if not api_key or not HAS_GENAI:
+        return None, False, None
+
+    safe_mime = mime_type if mime_type and "/" in mime_type else "image/jpeg"
+    prompt = """
+    あなたは松江北高校 理数科（高校1年生）の学習サポートAIです。
+    添付された画像は、生徒がスマホで撮影した「問題用紙・Focus Gold・ノート・答案」です。
+    画像を読み取り、次のJSON形式のみで出力してください。
+
+    【重要判定ルール】
+    画像が勉強の問題・プリント・ノート・答案ではなく、風景や無関係なものの場合は、
+    {"is_study_material": false, "message": "画像内に勉強の問題やノートが見当たりません。問題やノートの写真を撮影してください。"} のみを返してください。
+
+    【勉強の問題・答案の場合の出力JSON】
+    {
+      "is_study_material": true,
+      "subject": "科目名（数学I・A、化学基礎、物理基礎、英語 など）",
+      "unit": "単元名（例: 2次関数と不等式、物質量と化学反応式、運動の法則 など）",
+      "topic": "具体的な論点・問題テーマ（例: 文字定数を含む2次関数の最大最小）",
+      "miss_reason": "間違えやすいポイントや答案から読み取れるつまずき原因",
+      "hint": "本人が自力で解くための着眼点ヒント（答えそのものではなく考え方のカギ）",
+      "focus_gold_ref": "関連する単元・確認したい基本例題の目安",
+      "interval_days": 1,
+      "retention_rate": 50
+    }
+    """
+    image_part = {"mime_type": safe_mime, "data": image_bytes}
+    text, err = call_gemini([prompt, image_part], json_mode=True)
+    if text is None:
+        return None, True, err
+
+    try:
+        clean = re.sub(r"^```json\s*", "", text.strip())
+        clean = re.sub(r"\s*```$", "", clean)
+        start = clean.find("{")
+        end = clean.rfind("}")
+        if start != -1 and end != -1:
+            clean = clean[start:end + 1]
+        return json.loads(clean), True, None
+    except Exception as parse_err:
+        return None, True, f"解析結果の読み取りに失敗しました ({parse_err})"
+
+
+def safe_eval_math(formula: str) -> float:
+    """高校生の記法（^ を累乗として扱う等）に対応した安全な数式評価。"""
+    normalized = formula.strip().replace("×", "*").replace("÷", "/").replace("^", "**")
+    allowed_names = {
+        "math": math,
+        "sqrt": math.sqrt,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "log": math.log,
+        "log10": math.log10,
+        "pi": math.pi,
+        "e": math.e,
+        "abs": abs,
+    }
+    return eval(normalized, {"__builtins__": {}}, allowed_names)
+
+
+def build_printable_test_html(df_questions: pd.DataFrame, include_hint: bool) -> str:
+    """ブラウザでそのまま綺麗にA4印刷できる単体HTMLテスト用紙を生成する。"""
+    today_jp = datetime.date.today().strftime("%Y年%m月%d日")
+    q_count = len(df_questions)
+    per_score = round(100 / q_count, 1) if q_count > 0 else 0
+    cards = []
+    for idx, (_, q_row) in enumerate(df_questions.iterrows(), start=1):
+        qid = html.escape(str(q_row.get("id", f"Q-{idx}")))
+        sub = html.escape(str(q_row.get("subject", "科目")))
+        unit = html.escape(str(q_row.get("unit", "単元")))
+        topic = html.escape(str(q_row.get("topic", "問題テーマ")))
+        miss = html.escape(str(q_row.get("miss_reason", "")))
+        hint = html.escape(str(q_row.get("hint", "")))
+        hint_html = f'<div class="hint">💡 ヒント: {hint}</div>' if include_hint else ""
+        cards.append(f"""
+        <div class="q-block">
+            <div class="q-head">【第{idx}問】 [{sub}] {unit} <span class="qid">({qid})</span></div>
+            <div class="q-topic">{topic}</div>
+            <div class="q-miss">前回のつまずき: {miss}</div>
+            {hint_html}
+            <div class="answer-box">【解答・途中式スペース】</div>
+        </div>
+        """)
+    return f"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>週末弱点復習テスト ({today_jp})</title>
+<style>
+  @page {{ size: A4; margin: 14mm; }}
+  body {{ font-family: 'Hiragino Sans', 'Noto Sans JP', sans-serif; color: #1e293b; font-size: 10.5pt; line-height: 1.5; }}
+  .header {{ border-bottom: 2px solid #1e293b; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: flex-end; }}
+  .title {{ font-size: 14pt; font-weight: bold; }}
+  .meta {{ font-size: 9pt; color: #475569; }}
+  .q-block {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; page-break-inside: avoid; }}
+  .q-head {{ font-weight: bold; font-size: 10.5pt; color: #0f172a; margin-bottom: 4px; }}
+  .qid {{ font-weight: normal; color: #64748b; font-size: 9pt; }}
+  .q-topic {{ font-weight: bold; margin-bottom: 3px; }}
+  .q-miss {{ font-size: 9pt; color: #64748b; margin-bottom: 6px; }}
+  .hint {{ font-size: 9pt; background: #f1f5f9; padding: 5px 8px; border-radius: 4px; margin-bottom: 6px; }}
+  .answer-box {{ border: 1.5px dashed #94a3b8; border-radius: 4px; min-height: 110px; padding: 8px; color: #94a3b8; font-size: 8.5pt; }}
+  .print-btn {{ margin-bottom: 12px; padding: 8px 16px; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: bold; }}
+  @media print {{ .no-print {{ display: none; }} }}
+</style>
+</head>
+<body>
+  <button class="print-btn no-print" onclick="window.print()">🖨️ この用紙をA4で印刷 / PDF保存</button>
+  <div class="header">
+    <div>
+      <div class="title">週末 弱点総復習テスト</div>
+      <div class="meta">実施日: {today_jp} ｜ 全{q_count}問（目安 {max(q_count * 15, 15)}分 / 1問あたり約{per_score}点）</div>
+    </div>
+    <div class="meta">得点: ______ / 100</div>
+  </div>
+  {"".join(cards)}
+</body>
+</html>"""
+
+
+# ==========================================
+# サイドバー: 設定 & バックアップ & 安心コントロール
 # ==========================================
 with st.sidebar:
     st.title("🎓 AI Study Partner")
-    st.caption("松江北高 理数科・医学部現役合格プログラム")
-    
+    st.caption("松江北高 理数科 学習パートナー")
+
     st.divider()
-    
+
     # 1. Gemini API 設定
-    st.subheader("🤖 AI頭脳 (Gemini API)")
+    st.subheader("🤖 AI接続ステータス")
     gemini_key_input = st.text_input(
         "Gemini API Key:",
         value=get_gemini_api_key(),
         type="password",
-        help="Google AI Studioで取得したAPIキーを入力してください"
+        help="環境変数やSecretsで設定済みなら入力不要です"
     )
     if gemini_key_input:
         st.session_state["gemini_api_key"] = gemini_key_input
-        st.success("🟢 Gemini API 稼働中", icon="✨")
+        st.success("🟢 Gemini API 接続中", icon="✨")
     else:
-        st.info("ℹ️ キー未設定（シミュレーションAIが稼働中）")
+        st.warning("🟡 APIキー未設定（AI機能を使うにはキー設定が必要です）")
 
-    # 公式プラン（Google AI Plus）対応モデル選択
     model_options = {
-        "gemini-3.6-flash": "3.6 Flash（あらゆる場面でサポート ⚡ ※おすすめ）",
-        "gemini-3.5-flash-lite": "3.5 Flash-Lite（すばやく回答を得るのに最適 🚀）",
-        "gemini-3.1-pro": "3.1 Pro（高度な推論 🧠）",
-        "gemini-4-argon": "4 Argon（複雑なタスク 🔒 Google AI Pro限定）"
+        "gemini-3.6-flash": "3.6 Flash（普段使いにおすすめ ⚡）",
+        "gemini-3.5-flash-lite": "3.5 Flash-Lite（すばやく回答 🚀）",
+        "gemini-3.1-pro": "3.1 Pro（難問の深掘り 🧠）",
+        "gemini-4-argon": "4 Argon（高度な課題用）",
+        "gemini-2.5-flash": "2.5 Flash（安定フォールバック）",
     }
     selected_model_key = st.selectbox(
         "🧠 稼働モデル選択:",
         options=list(model_options.keys()),
         format_func=lambda k: model_options[k],
         index=0,
-        help="お使いのGoogle AI Plusプラン（3.6 Flash）に合わせて最適化されています"
+        help="応答エラーが出た場合は自動で他のモデルにもフォールバックします"
     )
     st.session_state["selected_gemini_model"] = selected_model_key
 
     st.divider()
 
-    # 2. 知識検索基盤: NotebookLM 連携
-    st.subheader("📚 知識ベース: NotebookLM")
-    st.caption("Focus Gold や 松江北高プリントPDFを格納したナレッジ検索")
+    # 2. 知識検索基盤: NotebookLM 連携（自走用）
+    st.subheader("📚 自分専用 NotebookLM")
+    st.caption("自分で重要だと思ったプリントやFocus GoldのPDFを入れて育てる自分だけの図書館です。")
     notebooklm_url = st.text_input(
-        "NotebookLM URL:",
+        "自分のNotebookLM URL:",
         value=st.session_state.get("notebooklm_url", DEFAULT_NOTEBOOKLM_URL),
-        help="あなたのNotebookLMノートブックのURLを貼り付けてください"
+        help="NotebookLMで自分のノートブックを作ったら、そのURLをここに貼ると1タップで開けます"
     )
     st.session_state["notebooklm_url"] = notebooklm_url
-    st.link_button("🚀 NotebookLMを開く", notebooklm_url, use_container_width=True)
+    st.link_button("🚀 NotebookLMを開く", notebooklm_url or DEFAULT_NOTEBOOKLM_URL, use_container_width=True)
 
     st.divider()
 
-    # 3. データ保存状態
-    st.subheader("💾 データ保存ステータス")
-    st.success("🟢 ローカル自動保存: 有効 (SQLite)", icon="💾")
-    st.caption("※タスク完了やチャット履歴はPC内に自動保存されています。")
+    # 3. データ保存 & バックアップ & リセット
+    st.subheader("💾 データ保存＆安心設定")
+    is_sheets_connected = get_spreadsheet() is not None
+    if is_sheets_connected:
+        st.success("🟢 クラウド自動同期: 有効 (Googleスプレッドシート)", icon="☁️")
+    else:
+        st.info("💾 ローカルDB保存中 (クラウド未連携)")
+        st.caption("※Streamlit Cloudでは再起動でリセットされる場合があるため、下のバックアップやスプレッドシート連携が安心です。")
 
-    # スプレッドシート連携（任意）
-    with st.expander("📊 Googleスプレッドシート連携（任意）"):
+    with st.expander("📊 バックアップ・スプレッドシート・初期化"):
         input_sheet = st.text_input(
-            "スプレッドシートID または URL",
+            "スプレッドシートID または URL（任意）",
             value=st.session_state.get("spreadsheet_input", DEFAULT_SPREADSHEET_ID),
         )
         current_sheet_id = extract_spreadsheet_id(input_sheet)
         st.session_state["spreadsheet_id"] = current_sheet_id
         st.session_state["spreadsheet_input"] = input_sheet
-        current_sheet_url = f"https://docs.google.com/spreadsheets/d/{current_sheet_id}/edit"
-        
-        c_l1, c_l2 = st.columns(2)
-        with c_l1:
-            st.link_button("📂 シート", current_sheet_url, use_container_width=True)
-        with c_l2:
-            st.link_button("➕ 新規作成", "https://sheets.new", use_container_width=True)
+
+        if is_sheets_connected:
+            c_sync1, c_sync2 = st.columns(2)
+            with c_sync1:
+                if st.button("⬇️ シートから読込", use_container_width=True):
+                    ok, cnt = pull_sheets_to_sqlite(force=True)
+                    if ok:
+                        st.toast(f"☁️ {cnt}シートを同期しました！")
+                        st.rerun()
+            with c_sync2:
+                if st.button("⬆️ シートへ保存", use_container_width=True):
+                    ok_cnt = sum(1 for t in ALL_SYNC_TABLES if sync_table_to_sheet(t))
+                    st.toast(f"☁️ {ok_cnt}テーブルをシートに保存しました！")
+
+        st.markdown("---")
+        st.download_button(
+            "📥 全データをJSONで保存",
+            data=export_all_data_json(),
+            file_name=f"study_backup_{datetime.date.today().strftime('%Y%m%d')}.json",
+            mime="application/json",
+            use_container_width=True
+        )
+        restore_file = st.file_uploader("📤 JSONバックアップから復元", type=["json"], key="restore_json")
+        if restore_file is not None:
+            if st.button("🔄 このバックアップで復元する", use_container_width=True):
+                ok, msg = import_all_data_json(restore_file.getvalue().decode("utf-8"))
+                if ok:
+                    st.toast(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        st.markdown("---")
+        if st.button("👀 サンプル問題を入れて試す", use_container_width=True):
+            local_seed_demo_data()
+            st.toast("お試し用のサンプル問題を少し追加しました！")
+            st.rerun()
+
+        if st.button("🗑️ 全データを消去してゼロから始める", use_container_width=True):
+            local_reset_all_user_data()
+            st.toast("すべての記録をリセットしました！")
+            st.rerun()
 
     st.divider()
-    st.subheader("👤 受講生プロフィール")
-    st.write("**志望校**: 医学部医学科")
-    st.write("**所属**: 松江北高校 理数科（高校1年生）")
-    st.write(f"**本日の日付**: {datetime.date.today().strftime('%Y年%m月%d日')}")
+    st.caption(f"📅 本日: {datetime.date.today().strftime('%Y年%m月%d日')}")
 
 # ==========================================
 # データの読み込み & ステータス
 # ==========================================
-df_roadmap, is_roadmap_live = fetch_sheet_data("target_roadmap")
-df_weakness, is_weakness_live = fetch_sheet_data("weakness_db")
-df_logs, is_logs_live = fetch_sheet_data("study_logs")
+df_roadmap = local_get_target_roadmap()
+df_weakness = local_get_weakness_db()
+df_logs = local_get_study_logs()
 
 today_str = datetime.date.today().strftime("%Y-%m-%d")
 today_logs = df_logs[df_logs["date"] == today_str] if not df_logs.empty and "date" in df_logs.columns else pd.DataFrame()
@@ -785,266 +1238,112 @@ total_today_exp = int(today_logs[today_logs["completed"] == True]["exp_earned"].
 total_today_hours = float(today_logs[today_logs["completed"] == True]["target_hours"].sum()) if not today_logs.empty and "target_hours" in today_logs.columns else 0.0
 
 with st.sidebar:
-    st.divider()
-    st.subheader("⚡ 本日のクイックステータス")
+    st.subheader("⚡ 本日の記録")
     streak_count = local_get_streak_days()
     is_checked_out = local_get_meta("last_checkout_date") == today_str
-    st.metric(label="連続学習記録", value=f"{streak_count}日連続 🔥", delta="本日達成済 ✅" if is_checked_out else "本日分未完了")
-    st.metric(label="本日獲得EXP", value=f"{total_today_exp} EXP", delta="目標 500 EXP")
-    st.metric(label="本日の学習時間", value=f"{total_today_hours:.1f} 時間")
+    st.metric(label="連続チェックアウト", value=f"{streak_count}日", delta="本日記録済 ✅" if is_checked_out else "まだ未記録")
+    st.metric(label="本日獲得EXP", value=f"{total_today_exp} EXP")
+    st.metric(label="本日の完了時間", value=f"{total_today_hours:.1f} 時間")
 
 # ==========================================
-# メイン画面ヘッダー
+# メイン画面ヘッダー & はじめてガイド
 # ==========================================
-st.title("AI学習パートナー 🚀")
-st.caption("松江北高校 理数科・医学部現役合格プログラム｜スマホ撮影OCR × Gemini 3.6 Flash × NotebookLM")
+st.title("AI学習パートナー 🎓")
+st.caption("松江北高 理数科 1年｜強制ゼロ・自分で選ぶ自走サポートアプリ")
 
-# タブ構成（5つのタブ）
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "🎯 今日の作戦会議",
+with st.expander("👋 はじめての方へ（30秒ガイド：このアプリで何ができる？）", expanded=False):
+    st.markdown("""
+    - **毎日使わなくてもOK**：まずは **「💬 24時間質問部屋」** で1問だけ聞いてみたり、**「🔄 弱点克服」** で間違えた問題を1枚撮るだけで十分です。
+    - **中身は自分のもの**：何を入れて何をやるかは全部あなたが決めます。最初から入っていたテスト予定や単元表も、自由に追加・削除できます。
+    - **やり直したいときは**：左メニューの **「💾 データ保存＆安心設定」** からいつでもワンクリックで全消去・ゼロリセットできます。
+    """)
+
+# タブ構成（普段使いやすい順番：ダッシュボード・質問部屋・弱点復習・作戦会議・ロードマップ）
+tab_dash, tab_chat, tab_weak, tab_plan, tab_road = st.tabs([
     "🏠 本日のダッシュボード",
+    "💬 24時間質問部屋",
     "🔄 弱点克服＆復習ドリル",
-    "📈 全体ロードマップ",
-    "💬 24時間質問部屋"
+    "🎯 今日の作戦会議",
+    "📈 全体ロードマップ"
 ])
 
 # ==========================================
-# タブ1: 🎯 今日の作戦会議（帰宅後〜夜の集中プランニング）
+# タブ1: 🏠 本日のダッシュボード
 # ==========================================
-with tab1:
-    st.header("🎯 放課後・夜の作戦会議（Today's Strategy）")
-    st.caption("学校から帰ってきたら、まずここを開いて今日の学習を組み立てましょう。残された時間や今日の疲労度に合わせて、**AIが科目配分・予想EXPを動的リアルタイム再計算**します。")
-    
-    col_input1, col_input2, col_input3 = st.columns([1, 1, 1])
-    with col_input1:
-        target_hours = st.slider("🎯 帰宅後の目標学習時間 (時間)", min_value=1.0, max_value=14.0, value=3.5, step=0.5, help="平日帰宅後は3〜4時間、休日は6〜10時間などその日の状況に合わせて選べます")
-    with col_input2:
-        study_style = st.selectbox(
-            "⚡ 本日の希望スタイル",
-            [
-                "バランス進行型（数I・A・理科・英語を均等に前進）",
-                "数学・理科 突破型（宿題＋Focus Gold難問特訓）",
-                "弱点集中メンテナンス型（忘却曲線ドリル＋解き直し）",
-                "定期テスト・模試対策型（松江北高 理数科カリキュラム対応）",
-                "先取り特訓型（数II・B Focus Gold先行攻略）",
-                "自由記述の課題・宿題に集中型 ✍️"
-            ]
-        )
-    with col_input3:
-        condition = st.select_slider(
-            "🧠 本日の集中度・疲労度コンディション",
-            options=["学校帰り・疲労気味 🥱", "ひと息ついてリセット ☕", "集中モード突入 ⚡", "休日・ゾーン突入 🔥"],
-            value="ひと息ついてリセット ☕"
-        )
-    
-    # フリー入力欄（ピンポイントな宿題や課題）
-    custom_goal_memo = st.text_input(
-        "✍️ 今日の具体的な課題・宿題メモ（任意）:",
-        placeholder="例: 明日提出の化学プリントを終わらせたい / Focus Gold例題65〜70の類題を完璧にする / 物理の運動方程式の宿題",
-        help="今日絶対に終わらせたい宿題や課題があれば入力してください。AIがプランに自動で組み込みます！"
-    )
-    
-    condition_multipliers = {
-        "学校帰り・疲労気味 🥱": 0.85,
-        "ひと息ついてリセット ☕": 1.0,
-        "集中モード突入 ⚡": 1.15,
-        "休日・ゾーン突入 🔥": 1.3
-    }
-    c_mul = condition_multipliers.get(condition, 1.0)
-    
-    # 動的再計算
-    h_a_math = round(target_hours * 0.40, 1)
-    h_a_eng  = round(target_hours * 0.25, 1)
-    h_a_chem = round(target_hours * 0.25, 1)
-    h_a_rev  = round(max(target_hours - (h_a_math + h_a_eng + h_a_chem), 0.5), 1)
-    exp_a    = int(target_hours * 80 * c_mul)
-    
-    h_b_math = round(target_hours * 0.50, 1)
-    h_b_phys = round(target_hours * 0.30, 1)
-    h_b_chem = round(target_hours * 0.15, 1)
-    h_b_out  = round(max(target_hours - (h_b_math + h_b_phys + h_b_chem), 0.5), 1)
-    exp_b    = int(target_hours * 90 * c_mul)
-    
-    h_c_weak = round(target_hours * 0.35, 1)
-    h_c_eng  = round(target_hours * 0.25, 1)
-    h_c_chem = round(target_hours * 0.25, 1)
-    h_c_self = round(max(target_hours - (h_c_weak + h_c_eng + h_c_chem), 0.5), 1)
-    exp_c    = int(target_hours * 70 * c_mul)
-
-    st.markdown("---")
-    
-    c_head, c_btn = st.columns([3, 1])
-    with c_head:
-        st.subheader(f"🤖 AI動的再計算プラン（本日の目標: {target_hours}時間 × {condition}）")
-    with c_btn:
-        generate_ai_plan = st.button("✨ Geminiに特注プラン考案", use_container_width=True)
-
-    if generate_ai_plan and get_gemini_api_key():
-        with st.spinner("Geminiがオーダーメイドプランを考案中..."):
-            prompt = f"""
-            受講生: 松江北高理数科高1（医学部志望）
-            目標学習時間: {target_hours}時間
-            希望スタイル: {study_style}
-            体調・集中度: {condition}
-            今日の具体的な課題・宿題メモ: '{custom_goal_memo or '特になし'}'
-            
-            生徒のメモにある宿題や課題を最優先に考慮し、医学部現役合格に向けて今日の学習時間配分と進め方のコツを3行で温かくアドバイスしてください。
-            """
-            custom_res = call_gemini(prompt)
-            if custom_res:
-                st.session_state["custom_ai_plan"] = custom_res
-
-    if "custom_ai_plan" in st.session_state:
-        with st.container(border=True):
-            st.markdown("#### 🌟 Geminiからの個別アドバイス")
-            st.markdown(st.session_state["custom_ai_plan"])
-
-    plan_col1, plan_col2, plan_col3 = st.columns(3)
-    
-    with plan_col1:
-        with st.container(border=True):
-            st.markdown("### 🅰️ プランA: 王道バランス")
-            st.caption("全科目をバランスよく伸ばす基本設計")
-            st.markdown(f"""
-            - **数学I・A 演習**: `{h_a_math}h`
-            - **英語 精読・語彙**: `{h_a_eng}h`
-            - **化学基礎 物質量**: `{h_a_chem}h`
-            - **忘却復習ドリル**: `{h_a_rev}h`
-            """)
-            st.metric(label="動的予想獲得EXP", value=f"+{exp_a} EXP", delta=f"{int(c_mul*100)}% 効率")
-            st.badge("推奨度: ★★★★★", icon="✨")
-    
-    with plan_col2:
-        with st.container(border=True):
-            st.markdown("### 🅱️ プランB: 数・理 突破")
-            st.caption("理数科の武器を極限まで強化")
-            st.markdown(f"""
-            - **数学 Focus Gold難問**: `{h_b_math}h`
-            - **物理基礎 力学特訓**: `{h_b_phys}h`
-            - **化学基礎 溶液・結晶**: `{h_b_chem}h`
-            - **ファインマン解説**: `{h_b_out}h`
-            """)
-            st.metric(label="動的予想獲得EXP", value=f"+{exp_b} EXP", delta=f"{int(c_mul*100)}% 効率")
-            st.badge("推奨度: ★★★★☆", icon="🔥")
-            
-    with plan_col3:
-        with st.container(border=True):
-            st.markdown("### 🅲 プランC: 弱点総ざらい")
-            st.caption("忘却曲線の黄色信号を徹底メンテナンス")
-            st.markdown(f"""
-            - **苦手単元 集中特訓**: `{h_c_weak}h`
-            - **英文法・構文復習**: `{h_c_eng}h`
-            - **理科基礎 用語暗記**: `{h_c_chem}h`
-            - **解き直し自己解説**: `{h_c_self}h`
-            """)
-            st.metric(label="動的予想獲得EXP", value=f"+{exp_c} EXP", delta=f"{int(c_mul*100)}% 効率")
-            st.badge("推奨度: ★★★☆☆", icon="🛡️")
-
-    selected_plan = st.radio("採用するプランを選択してください:", ["プランA（王道バランス）", "プランB（数・理 突破）", "プランC（弱点総ざらい）"], horizontal=True)
-    
-    if st.button("🚀 このプランで本日のスケジュールを確定する", type="primary", use_container_width=True):
-        if "プランA" in selected_plan:
-            tasks_to_set = [
-                {"subject": "数学I・A", "task_name": f"【数学】2次関数・確率 演習 ({h_a_math}h)", "hours": h_a_math, "exp": int(exp_a*0.4)},
-                {"subject": "英語", "task_name": f"【英語】精読＆鉄壁語彙セクション ({h_a_eng}h)", "hours": h_a_eng, "exp": int(exp_a*0.25)},
-                {"subject": "化学基礎", "task_name": f"【化学】物質量・溶液 総合演習 ({h_a_chem}h)", "hours": h_a_chem, "exp": int(exp_a*0.25)},
-                {"subject": "復習ドリル", "task_name": f"【復習】忘却曲線復習ドリル ({h_a_rev}h)", "hours": h_a_rev, "exp": int(exp_a*0.1)},
-            ]
-        elif "プランB" in selected_plan:
-            tasks_to_set = [
-                {"subject": "数学I・A", "task_name": f"【数学】Focus Gold難問・先取り ({h_b_math}h)", "hours": h_b_math, "exp": int(exp_b*0.5)},
-                {"subject": "物理基礎", "task_name": f"【物理】力学・運動方程式特訓 ({h_b_phys}h)", "hours": h_b_phys, "exp": int(exp_b*0.3)},
-                {"subject": "化学基礎", "task_name": f"【化学】結晶格子・溶液の計算 ({h_b_chem}h)", "hours": h_b_chem, "exp": int(exp_b*0.15)},
-                {"subject": "ファインマン", "task_name": f"【解説】ファインマン思考アウトプット ({h_b_out}h)", "hours": h_b_out, "exp": int(exp_b*0.05)},
-            ]
-        else:
-            tasks_to_set = [
-                {"subject": "弱点特訓", "task_name": f"【苦手】忘却リスト集中ドリル ({h_c_weak}h)", "hours": h_c_weak, "exp": int(exp_c*0.35)},
-                {"subject": "英語", "task_name": f"【英語】英文法・重要構文復習 ({h_c_eng}h)", "hours": h_c_eng, "exp": int(exp_c*0.25)},
-                {"subject": "化学基礎", "task_name": f"【化学】用語・基本計算の総ざらい ({h_c_chem}h)", "hours": h_c_chem, "exp": int(exp_c*0.25)},
-                {"subject": "解き直し", "task_name": f"【自己解説】誤答原因の自己分析 ({h_c_self}h)", "hours": h_c_self, "exp": int(exp_c*0.15)},
-            ]
-
-        # フリー入力の重点課題があれば最優先タスクとして先頭に追加
-        if custom_goal_memo and custom_goal_memo.strip():
-            tasks_to_set.insert(0, {
-                "subject": "最優先課題",
-                "task_name": f"【今日やる宿題・課題】{custom_goal_memo.strip()}",
-                "hours": 1.0,
-                "exp": 100
-            })
-
-        local_set_today_plan_tasks(tasks_to_set)
-        st.success(f"『{selected_plan}』で本日のタスク（合計 {len(tasks_to_set)}個 / {sum(t['exp'] for t in tasks_to_set)} EXP）をダッシュボードに反映・保存しました！")
-        st.balloons()
-        st.rerun()
-
-
-# ==========================================
-# タブ2: 🏠 本日のダッシュボード
-# ==========================================
-with tab2:
+with tab_dash:
     st.header("🏠 本日のダッシュボード")
-    
-    with st.chat_message("assistant", avatar="🤖"):
-        st.markdown(f"""
-        **【AIメンターメッセージ】学校お疲れ様でした！**  
-        松江北高校での授業や課題を乗り切った自分をまず労いましょう。ひと息ついたら、自分のペースで医学部合格へ一歩前進！  
-        今日間違えた問題はスマホで撮影して「弱点克服ドリル」に登録しましょう。タスク完了や復習EXPはすべて自動保存されます ✨
-        """)
-        
-    st.markdown("---")
-    
-    st.subheader("🎖️ 医学部合格EXPメーター")
-    exp_col1, exp_col2, exp_col3 = st.columns([1, 2, 1])
-    
-    total_accumulated_exp = int(df_logs[df_logs["completed"] == True]["exp_earned"].sum()) if not df_logs.empty and "exp_earned" in df_logs.columns else 3450
-    level = 10 + (total_accumulated_exp // 300)
+
+    total_accumulated_exp = int(df_logs[df_logs["completed"] == True]["exp_earned"].sum()) if not df_logs.empty and "exp_earned" in df_logs.columns else 0
+    level = 1 + (total_accumulated_exp // 300)
     current_level_exp = total_accumulated_exp % 300
-    
+
+    exp_col1, exp_col2, exp_col3 = st.columns([1, 2, 1])
     with exp_col1:
-        st.metric("現在のレベル", f"Lv. {level}", delta="+1 Lv (今週)")
+        st.metric("現在のレベル", f"Lv. {level}")
     with exp_col2:
         st.write(f"**累計EXP**: {total_accumulated_exp:,} EXP（次のレベルまであと {300 - current_level_exp} EXP）")
         st.progress(min(max(current_level_exp / 300, 0.0), 1.0))
     with exp_col3:
-        target_today_hours = float(today_logs["target_hours"].sum()) if not today_logs.empty and "target_hours" in today_logs.columns else 6.0
-        st.metric("今日の実績時間", f"{total_today_hours:.1f}h / {target_today_hours:.1f}h", delta=f"{int(total_today_hours / target_today_hours * 100) if target_today_hours > 0 else 0}% 達成")
-        
+        target_today_hours = float(today_logs["target_hours"].sum()) if not today_logs.empty and "target_hours" in today_logs.columns else 0.0
+        pct_today = int(total_today_hours / target_today_hours * 100) if target_today_hours > 0 else 0
+        st.metric("今日の実績時間", f"{total_today_hours:.1f}h / {target_today_hours:.1f}h", delta=f"{pct_today}% 達成")
+
     st.markdown("---")
-    
-    st.subheader("📋 本日やるべきタスク（動的再計算プラン連動）")
-    st.caption("チェックを入れると即座にローカルDBへ保存されます。")
-    
+    st.subheader("📋 今日やることリスト")
+
+    # 1行でサッとタスク追加できるクイックフォーム
+    with st.form("quick_add_task_form", clear_on_submit=True):
+        qc1, qc2, qc3, qc4 = st.columns([1.4, 3, 1, 1.2])
+        with qc1:
+            q_sub = st.selectbox("科目", ["数学I・A", "数学II・B", "化学基礎", "物理基礎", "英語", "国語・情報", "その他"], label_visibility="collapsed")
+        with qc2:
+            q_name = st.text_input("タスク", placeholder="今日やることを1つ入力（例: 化学プリントP.3終わらせる）", label_visibility="collapsed")
+        with qc3:
+            q_hrs = st.number_input("時間(h)", min_value=0.25, max_value=8.0, value=0.5, step=0.25, label_visibility="collapsed")
+        with qc4:
+            submitted_quick = st.form_submit_button("➕ 追加", use_container_width=True)
+        if submitted_quick:
+            if q_name.strip():
+                local_add_single_task(q_sub, q_name.strip(), q_hrs, exp=int(q_hrs * 80))
+                st.toast(f"タスクを追加しました: {q_name.strip()}")
+                st.rerun()
+            else:
+                st.warning("やることを入力してください。")
+
     if today_logs.empty:
-        st.info("💡 **本日のタスクはまだ設定されていません。**  \n上のタブにある **「🎯 今日の作戦会議」** で今日使える時間に合わせてプランを確定するか、下のボタンからワンクリックで本日の標準タスクを開始できます。")
-        if st.button("⚡ 本日の王道タスク（放課後3.5hバランス）を今すぐセットする", type="primary"):
+        st.info("💡 **今日のタスクはまだありません。** 上の欄に1つだけ入力するか、**「🎯 今日の作戦会議」** タブからまとめて時間割を作れます。")
+        if st.button("👀 お試し標準タスク（放課後バランス）を入れてみる"):
             default_tasks = [
-                {"subject": "数学I・A", "task_name": "【数学】Focus Gold 2次関数・期末対策演習 (1.5h)", "hours": 1.5, "exp": 120},
-                {"subject": "化学基礎", "task_name": "【化学】モル計算・物質量と濃度 演習 (1.0h)", "hours": 1.0, "exp": 80},
-                {"subject": "英語", "task_name": "【英語】英文解釈精読 ＆ 鉄壁語彙セクション (0.8h)", "hours": 0.8, "exp": 70},
-                {"subject": "復習ドリル", "task_name": "【復習】エビングハウス忘却曲線ドリル (0.5h)", "hours": 0.5, "exp": 50},
+                {"subject": "数学I・A", "task_name": "Focus Gold 例題演習 (1.5h)", "hours": 1.5, "exp": 120},
+                {"subject": "化学基礎", "task_name": "モル計算・化学反応式 演習 (1.0h)", "hours": 1.0, "exp": 80},
+                {"subject": "英語", "task_name": "単語帳・英文解釈 (0.5h)", "hours": 0.5, "exp": 50},
+                {"subject": "復習ドリル", "task_name": "弱点復習 1〜2問 (0.5h)", "hours": 0.5, "exp": 50},
             ]
             local_set_today_plan_tasks(default_tasks)
-            st.toast("本日のタスクをセットしました！")
+            st.toast("今日の標準タスクをセットしました！")
             st.rerun()
     else:
         col_t1, col_t2 = st.columns([2, 1])
+        completed_flags = []
         with col_t1:
-            completed_flags = []
             for idx, row in today_logs.iterrows():
-                log_id = row.get("log_id", f"LOG-{idx}")
-                task_label = f"【{row.get('subject', '未設定')}】{row.get('task_name', '')} — +{row.get('exp_earned', 50)} EXP"
+                log_id = str(row.get("log_id", f"LOG-{idx}"))
+                task_label = f"【{row.get('subject', '未設定')}】{row.get('task_name', '')}（{row.get('target_hours', 0)}h / +{row.get('exp_earned', 50)} EXP）"
                 is_done = bool(row.get("completed", False))
-                checked = st.checkbox(task_label, value=is_done, key=f"task_{log_id}")
-                
+                tc1, tc2 = st.columns([9, 1])
+                with tc1:
+                    checked = st.checkbox(task_label, value=is_done, key=f"task_{log_id}")
+                with tc2:
+                    if st.button("🗑️", key=f"del_task_{log_id}", help="このタスクを削除"):
+                        local_delete_task(log_id)
+                        st.rerun()
+
                 if checked != is_done:
                     local_update_task_completed(log_id, checked)
-                    st.toast(f"💾 タスク状態を保存しました: {task_label[:25]}... (完了: {checked})")
+                    st.toast(f"💾 保存しました: {row.get('task_name', '')[:20]}")
                     st.rerun()
-                
                 completed_flags.append(checked)
-                
+
         with col_t2:
             with st.container(border=True):
                 st.markdown("**今日の達成度**")
@@ -1053,760 +1352,791 @@ with tab2:
                 st.write(f"完了タスク: **{done_count} / {total_count}**")
                 st.progress(done_count / total_count if total_count > 0 else 0.0)
                 if done_count == total_count and total_count > 0:
-                    st.success("🎉 本日の全タスク達成！素晴らしい集中力です！")
+                    st.success("🎉 本日の全タスク達成！おつかれさま！")
                 else:
-                    st.info("💡 1問終わるごとに小さな休憩を挟みましょう。")
+                    st.caption("1つ終わるごとにチェックを入れてOK。")
 
-        # ----------------------------------------------------
-        # 新機能: 🌙 夜の振り返り（Daily Check-out）
-        # ----------------------------------------------------
-        st.markdown("---")
-        st.subheader("🌙 夜の振り返り（Daily Check-out）")
-        st.caption("1日の学習を締めくくり、ソクラテス先生から明日に繋がる総括フィードバックを受け取ります。")
+    # 夜の振り返り（タスク0件の日でも「1問解いた日」として振り返れるように常時利用可能に）
+    st.markdown("---")
+    with st.expander("🌙 1日の振り返り＆記録（寝る前1分）", expanded=not today_logs.empty):
+        checkout_note = st.text_area(
+            "✍️ 今日のメモ（できたこと・引っかかったこと・明日やることなど）:",
+            value=local_get_meta("today_checkout_note", ""),
+            placeholder="例: 今日は化学プリントを終わらせた。明日は数学の2次関数を少し見直したい。"
+        )
+        saved_feedback = local_get_meta("today_checkout_feedback", "")
 
-        with st.container(border=True):
-            col_co1, col_co2, col_co3 = st.columns(3)
-            with col_co1:
-                st.metric("本日達成タスク", f"{done_count} / {total_count} 個", delta=f"{int(done_count/total_count*100) if total_count>0 else 0}% 消化")
-            with col_co2:
-                st.metric("本日の実績時間", f"{total_today_hours:.1f} 時間")
-            with col_co3:
-                st.metric("本日獲得EXP", f"+{total_today_exp} EXP", delta="自己最高記録ペース！" if total_today_exp >= 400 else "着実な前進")
+        if st.button("🌙 今日の記録を保存してAIからひとこと受け取る", type="primary", use_container_width=True):
+            done_cnt_co = int(today_logs[today_logs["completed"] == True].shape[0]) if not today_logs.empty else 0
+            total_cnt_co = int(today_logs.shape[0]) if not today_logs.empty else 0
+            with st.spinner("コメントを作成中..."):
+                if get_gemini_api_key():
+                    sys_prompt = """
+                    あなたは松江北高校理数科（高1）の勉強をサポートする、落ち着いた優しいメンターです。
+                    生徒の今日の学習時間・メモを読み、上から目線や過剰なプレッシャーにならず、
+                    今日やったことへの素直な労いと、明日に向けた短い前向きなコメントを2〜3行で返してください。
+                    """
+                    prompt = (
+                        f"完了タスク: {done_cnt_co}/{total_cnt_co}\n"
+                        f"学習時間: {total_today_hours}時間\n"
+                        f"獲得EXP: {total_today_exp} EXP\n"
+                        f"メモ: {checkout_note or '（記入なし）'}"
+                    )
+                    ai_feedback, err = call_gemini(prompt, sys_prompt)
+                    if err:
+                        st.warning(f"AIコメント取得に失敗したため簡易メッセージを表示します: {err}")
+                else:
+                    ai_feedback = None
 
-            checkout_note = st.text_area(
-                "✍️ 本日の気づき・反省メモ（Focus Goldの解き応えや明日の課題など）:",
-                value=local_get_meta("today_checkout_note", ""),
-                placeholder="例: Focus Gold例題65の2次関数の場合分けは軸の図を描くことで完全に納得できた。明日は化学基礎のモル濃度計算から始めたい。"
-            )
+                if not ai_feedback:
+                    ai_feedback = f"今日もおつかれさまでした！（獲得: +{total_today_exp} EXP / {total_today_hours:.1f}時間） 寝ている間に記憶が整理されるので、今夜はゆっくり休んでくださいね。"
 
-            saved_feedback = local_get_meta("today_checkout_feedback", "")
+                new_streak = local_checkout_today(checkout_note, ai_feedback)
+                st.toast(f"🌙 今日の記録を保存しました！（連続記録: {new_streak}日）")
+                st.rerun()
 
-            if st.button("🎉 本日の学習を完了してAI終礼メッセージをもらう", type="primary", use_container_width=True):
-                with st.spinner("ソクラテス先生が今日1日の学習データを総括中..."):
-                    api_key = get_gemini_api_key()
-                    if api_key:
-                        sys_prompt = """
-                        あなたは松江北高校理数科（高1）の医学部受験指導責任者・ソクラテスAIメンターです。
-                        生徒が1日の学習を終えてチェックアウト（夜の振り返り）を行いました。
-                        生徒の達成タスク数、実績時間、獲得EXP、および振り返りメモを読み、
-                        ・今日やり遂げた努力への温かい称賛
-                        ・医学部現役合格に向けた前進の評価
-                        ・今夜はしっかり寝て脳に記憶を定着させるよう労う終礼メッセージ
-                        を、知性と温かさに満ちた丁寧な言葉で3〜4行で述べてください。
-                        """
-                        prompt = f"""
-                        受講生: 松江北高校理数科 1年生（医学部志望）
-                        本日達成タスク: {done_count} / {total_count}
-                        学習時間: {total_today_hours}時間
-                        獲得EXP: {total_today_exp} EXP
-                        生徒のメモ: {checkout_note}
-                        """
-                        ai_feedback = call_gemini(prompt, sys_prompt)
-                    else:
-                        ai_feedback = None
+        if saved_feedback:
+            with st.chat_message("assistant", avatar="🧑‍🏫"):
+                st.markdown(saved_feedback)
 
-                    if not ai_feedback:
-                        ai_feedback = f"""
-                        **【ソクラテス先生からの終礼メッセージ】**  
-                        今日1日、本当にお疲れ様でした！『{checkout_note or '計画通りの集中学習'}』という気づきを得られたことは、医学部現役合格への極めて大きな一歩です。  
-                        今日獲得した **+{total_today_exp} EXP** は確実にあなたの実力になっています。寝ている間に脳が今日学んだ記憶（Focus Goldや単語）を整理して定着させますので、今夜は温かいお風呂に入ってしっかり休みましょう。明日も一緒に頑張りましょう！ 🛌✨
-                        """
 
-                    new_streak = local_checkout_today(checkout_note, ai_feedback)
-                    st.toast(f"🔥 連続学習記録が {new_streak}日連続 に更新されました！")
-                    st.balloons()
+# ==========================================
+# タブ2: 💬 24時間質問部屋（写真質問 + モード切替 + 文脈連動）
+# ==========================================
+with tab_chat:
+    st.header("💬 24時間質問部屋")
+    st.caption("言葉で説明しづらい数式・図形・化学式は、そのまま写真を添付して質問できます。")
+
+    chat_ctrl1, chat_ctrl2, chat_ctrl3 = st.columns([2.2, 2.2, 1])
+    with chat_ctrl1:
+        answer_mode = st.radio(
+            "AIの答え方モード:",
+            ["💡 ヒントで導く（ソクラテス式）", "📖 サクッと解説（答えも知りたい）"],
+            horizontal=True
+        )
+    with chat_ctrl2:
+        use_weakness_ctx = st.checkbox("弱点DBの記録を文脈に含める", value=True, help="登録している苦手単元を踏まえて答えます")
+    with chat_ctrl3:
+        if st.button("🧹 会話リセット", use_container_width=True):
+            local_clear_chat_history()
+            st.toast("会話履歴をリセットしました")
+            st.rerun()
+
+    chat_logs = local_get_chat_history()
+    for msg in chat_logs:
+        avatar = "🧑‍🎓" if msg["role"] == "user" else "🏛️"
+        with st.chat_message(msg["role"], avatar=avatar):
+            st.markdown(msg["content"])
+
+    with st.expander("📸 問題の写真・スクショを添付して質問する（任意）", expanded=False):
+        chat_img_src = st.radio("写真の読み込み方法:", ["🖼️ アルバム・ファイルから選ぶ", "📷 カメラで撮影する"], horizontal=True, key="chat_img_src")
+        if chat_img_src == "📷 カメラで撮影する":
+            chat_image = st.camera_input("問題の写真を撮る", key="chat_cam")
+        else:
+            chat_image = st.file_uploader("画像を選ぶ", type=["jpg", "jpeg", "png", "webp"], key="chat_up")
+        if chat_image is not None:
+            st.image(chat_image, caption="次の質問と一緒にAIへ送信されます", width=280)
+
+    if user_prompt := st.chat_input("質問を入力してください（写真だけのときは「これの解き方を教えて」など）"):
+        user_display = f"{user_prompt}\n\n*(📸 画像添付あり)*" if chat_image is not None else user_prompt
+        local_add_chat_message("user", user_display)
+        with st.chat_message("user", avatar="🧑‍🎓"):
+            st.markdown(user_display)
+
+        with st.spinner("回答を作成中..."):
+            if not get_gemini_api_key():
+                st.error("⚠️ Gemini APIキーが設定されていないため、AIからの回答を生成できません。左メニュー（サイドバー）の『AI接続ステータス』を確認してください。")
+            else:
+                if "サクッと解説" in answer_mode:
+                    style_rule = """
+                    1. 生徒はまず答え・方針・解説をしっかり知りたい状態なので、結論や途中式を省略せず分かりやすく解説してください。
+                    2. 最後に「なぜこの考え方が大事か」「テストでミスしないポイント」を1〜2行で添えてください。
+                    """
+                else:
+                    style_rule = """
+                    1. すぐ答えを全部出さず、まず考え方の糸口や「どこに注目するか」を問いかけてヒントを出してください。
+                    2. ただし生徒が「答えを教えて」「それでもわからない」と2回目以降に求めてきた場合は、出し惜しみせず丁寧に答えと解説まで教えてください。
+                    """
+
+                weakness_ctx = ""
+                if use_weakness_ctx and not df_weakness.empty:
+                    recent_topics = ", ".join(df_weakness["topic"].dropna().astype(str).tail(5).tolist())
+                    weakness_ctx = f"\n参考：現在この生徒が弱点リストに登録しているテーマ: {recent_topics}"
+
+                sys_prompt = f"""
+                あなたは松江北高校 理数科（高1）の学習をサポートする分かりやすいAIメンターです。
+                【回答ルール】
+                {style_rule}
+                3. 数式は見やすい LaTeX 記法（$...$ や $$...$$）を使ってください。
+                4. 高圧的にならず、話しかけやすい丁寧な口調で回答してください。
+                {weakness_ctx}
+                """
+
+                recent_history = "\n".join([f"{m['role']}: {m['content']}" for m in chat_logs[-12:]])
+                text_payload = f"これまでの対話履歴:\n{recent_history}\n\n生徒の今回の質問:\n{user_prompt}"
+
+                if chat_image is not None:
+                    safe_mime = chat_image.type if chat_image.type and "/" in chat_image.type else "image/jpeg"
+                    contents = [text_payload, {"mime_type": safe_mime, "data": chat_image.getvalue()}]
+                else:
+                    contents = text_payload
+
+                response, err = call_gemini(contents, system_instruction=sys_prompt)
+                if err:
+                    st.error(f"AI呼び出しエラー: {err}")
+                elif response:
+                    local_add_chat_message("assistant", response)
+                    with st.chat_message("assistant", avatar="🏛️"):
+                        st.markdown(response)
                     st.rerun()
 
-            if saved_feedback:
-                st.markdown("#### 🌟 ソクラテス先生からの終礼総括メッセージ")
-                with st.chat_message("assistant", avatar="🧑‍🏫"):
-                    st.markdown(saved_feedback)
-
 
 # ==========================================
-# タブ3: 🔄 弱点克服＆復習ドリル（スマホ撮影OCR ＆ NotebookLM連携）
+# タブ3: 🔄 弱点克服＆復習ドリル
 # ==========================================
-with tab3:
+with tab_weak:
     st.header("🔄 弱点克服＆復習ドリル")
-    st.caption("スマホ写真OCR自動登録 × Focus Gold知識検索 (NotebookLM) × Python自己検算")
+    st.caption("自分で重要だと思った問題だけを登録 → 忘れるタイミングで再表示 → A4テスト用紙に印刷。")
 
-    # ----------------------------------------------------
-    # 新機能: 📸 スマホ写真OCR・即時弱点登録機能
-    # ----------------------------------------------------
-    with st.expander("📸 【スマホ撮影】間違えた問題を写真で撮って即時登録する", expanded=False):
-        st.markdown("""
-        スマホのカメラで間違えた問題やノートを撮影するか、アルバムから写真を選択してください。  
-        **Gemini 3.6 Flash** が画像をその場で読み取り、誤答原因とヒントを抽出して弱点ドリルへ自動追加します。
-        """)
-        
-        up_col1, up_col2 = st.columns(2)
-        with up_col1:
-            camera_file = st.camera_input("📷 スマホカメラで直接撮影")
-        with up_col2:
-            upload_file = st.file_uploader("🖼️ アルバムから写真を選択", type=["jpg", "jpeg", "png", "webp"])
-            
-        target_image_file = camera_file or upload_file
-        
-        if target_image_file is not None:
-            st.image(target_image_file, caption="アップロードされた写真", width=360)
-            
-            if st.button("🔍 Gemini 3.6 Flash で自動OCR＆誤答分析を実行", type="primary"):
-                with st.spinner("Gemini 3.6 Flash が手書き答案・数式を読み取り、誤答原因を深層分析中..."):
-                    img_bytes = target_image_file.getvalue()
-                    analysis_result, is_live_api = analyze_image_with_gemini_py(img_bytes, target_image_file.type)
-                    
-                    if is_live_api:
-                        # 実際のAPIで解析成功
-                        if analysis_result and not analysis_result.get("is_study_material", True):
-                            st.warning(f"⚠️ {analysis_result.get('message', '勉強の問題やノートが写っていないようです。問題集やプリントを撮影してください。')}")
+    # 1. 問題登録（カメラOCR or 手入力）
+    with st.expander("📸 間違えた問題・重要問題を登録する（写真OCR ＆ 手入力）", expanded=df_weakness.empty):
+        reg_mode = st.radio("登録方法:", ["📷 写真からAI自動登録", "✍️ 自分で手入力して登録"], horizontal=True)
+
+        if reg_mode == "📷 写真からAI自動登録":
+            img_source = st.radio("画像の選び方:", ["🖼️ アルバムから選択", "📷 カメラで撮影"], horizontal=True, key="ocr_src")
+            if img_source == "📷 カメラで撮影":
+                target_image_file = st.camera_input("問題の写真を撮影", key="ocr_cam")
+            else:
+                target_image_file = st.file_uploader("画像を選択", type=["jpg", "jpeg", "png", "webp"], key="ocr_up")
+
+            if target_image_file is not None:
+                st.image(target_image_file, caption="選択された画像", width=340)
+                if st.button("🔍 Gemini で問題を読み取り・分析する", type="primary"):
+                    with st.spinner("画像を解析中..."):
+                        img_bytes = target_image_file.getvalue()
+                        analysis_result, is_live_api, err_msg = analyze_image_with_gemini_py(img_bytes, target_image_file.type)
+                        if not is_live_api:
+                            st.error("⚠️ Gemini APIキーが未設定のため、写真解析を実行できません。左メニューの『AI接続ステータス』を確認してください。")
+                        elif err_msg:
+                            st.error(f"画像OCR解析エラー: {err_msg}")
+                        elif analysis_result and not analysis_result.get("is_study_material", True):
+                            st.warning(f"⚠️ {analysis_result.get('message', '勉強の問題やノートが見つかりませんでした。')}")
                         elif analysis_result:
                             st.session_state["latest_ocr_analysis"] = analysis_result
-                            st.session_state["is_live_ocr"] = True
-                            st.success("✅ Gemini 3.6 Flash による画像解析が完了しました！")
-                    else:
-                        # APIキー未設定時のシミュレーションサンプル
-                        st.warning("⚠️ **Gemini APIキーが未設定のため、AIによる実際の画像認識は行われませんでした。** サイドバーにAPIキーを入力すると、本物の写真認識が動作します。（※以下はシミュレーション用のサンプル表示です）")
-                        st.session_state["latest_ocr_analysis"] = {
-                            "subject": "数学I・A",
-                            "unit": "2次関数（Focus Gold 例題65）",
-                            "topic": "文字定数を含む2次関数の区間内最大値",
-                            "miss_reason": "軸 x = a が定義域の中央値より右にある場合と左にある場合で、どちらの端点が最大になるかの判定で図を描かずに解いた",
-                            "hint": "放物線の対称性を思い出そう。定義域の真ん中 (p+q)/2 より軸がどちらに傾いているかで、遠い方の端点が決まります。",
-                            "focus_gold_ref": "Focus Gold 数学I 例題65『2次関数の最大・最小(3)』",
-                            "interval_days": 1,
-                            "retention_rate": 50
-                        }
-                        st.session_state["is_live_ocr"] = False
+                            st.success("✅ 画像解析が完了しました！内容を確認・編集して保存できます。")
 
-        if "latest_ocr_analysis" in st.session_state:
-            res = st.session_state["latest_ocr_analysis"]
-            is_live_ocr = st.session_state.get("is_live_ocr", False)
-            with st.container(border=True):
-                if is_live_ocr:
-                    st.badge("🟢 Gemini 3.6 Flash 実画像解析完了", icon="✨")
-                else:
-                    st.badge("🟡 シミュレーション表示（APIキー未入力）", icon="ℹ️")
-                st.markdown(f"### 📋 解析結果: 【{res.get('subject')}】{res.get('topic')}")
-                st.write(f"・**単元**: {res.get('unit')}")
-                st.write(f"・**誤答の原因**: {res.get('miss_reason')}")
-                st.write(f"・**着眼点ヒント**: {res.get('hint')}")
-                st.info(f"📖 **参考書連携**: {res.get('focus_gold_ref', 'Focus Gold 該当例題を参照')}")
-                
-                col_save_btn, col_nb_btn = st.columns(2)
-                with col_save_btn:
-                    if st.button("💾 この問題を弱点ドリル（エビングハウス忘却曲線）に登録", type="primary", use_container_width=True):
-                        new_wid = local_add_weakness_record(res)
-                        st.toast(f"弱点問題 {new_wid} を登録しました！明日（1日後）の復習対象になります。")
+            if "latest_ocr_analysis" in st.session_state:
+                res = st.session_state["latest_ocr_analysis"]
+                with st.form("confirm_ocr_form"):
+                    st.markdown("#### 📋 解析結果（必要なら直してから登録できます）")
+                    ed_sub = st.text_input("科目", value=str(res.get("subject", "数学I・A")))
+                    ed_unit = st.text_input("単元", value=str(res.get("unit", "")))
+                    ed_topic = st.text_input("問題テーマ", value=str(res.get("topic", "")))
+                    ed_miss = st.text_area("つまずき・注意点", value=str(res.get("miss_reason", "")))
+                    ed_hint = st.text_area("解き方のヒント", value=str(res.get("hint", "")))
+                    c_s1, c_s2 = st.columns(2)
+                    with c_s1:
+                        save_ocr = st.form_submit_button("💾 弱点リストに保存", type="primary", use_container_width=True)
+                    with c_s2:
+                        discard_ocr = st.form_submit_button("✖️ 破棄する", use_container_width=True)
+
+                    if save_ocr:
+                        new_wid = local_add_weakness_record({
+                            "subject": ed_sub,
+                            "unit": ed_unit,
+                            "topic": ed_topic,
+                            "miss_reason": ed_miss,
+                            "hint": ed_hint,
+                            "interval_days": 1,
+                            "retention_rate": 50,
+                        })
+                        del st.session_state["latest_ocr_analysis"]
+                        st.toast(f"弱点問題 {new_wid} を登録しました！")
+                        st.rerun()
+                    if discard_ocr:
                         del st.session_state["latest_ocr_analysis"]
                         st.rerun()
-                with col_nb_btn:
-                    nb_query_url = f"{st.session_state.get('notebooklm_url', DEFAULT_NOTEBOOKLM_URL)}"
-                    st.link_button("📚 NotebookLM で解説PDFを検索", nb_query_url, use_container_width=True)
-
-    st.markdown("---")
-    
-    # 忘却曲線復習アラート
-    st.subheader("📚 今日の忘却曲線アラート（復習対象）")
-    
-    if df_weakness.empty:
-        st.info("現在、復習対象の弱点データはありません。")
-    else:
-        w_cols = st.columns(2)
-        for i, (_, row) in enumerate(df_weakness.iterrows()):
-            w_id = row.get("id", f"W-{i}")
-            with w_cols[i % 2]:
-                with st.container(border=True):
-                    retention = row.get("retention_rate", 50)
-                    badge_icon = "🚨" if retention < 50 else "⚠️"
-                    st.badge(f"復習サイクル: {row.get('interval_days', 1)}日目 (記憶保持率 {retention}%)", icon=badge_icon)
-                    st.markdown(f"#### 【{row.get('subject', '')}】{row.get('topic', '')}")
-                    st.markdown(f"**単元**: {row.get('unit', '')} | **ID**: `{w_id}` | **状態**: `{row.get('status', '復習待ち')}`")
-                    st.write(f"**前回ミス内容**: {row.get('miss_reason', '')}")
-                    
-                    with st.expander("📝 問題・ヒント・自己評価で復習サイクルを更新"):
-                        st.write(f"**ヒント・着眼点**: {row.get('hint', '')}")
-                        st.link_button("📖 NotebookLMでFocus Gold類題を引く", st.session_state.get("notebooklm_url", DEFAULT_NOTEBOOKLM_URL), use_container_width=True)
-                        
-                        st.markdown("---")
-                        st.caption("🧠 **自力で解いてみてどうでしたか？（理解度を選択すると次回復習日が自動計算されます）**")
-                        ev_c1, ev_c2, ev_c3 = st.columns(3)
-                        with ev_c1:
-                            if st.button("🟢 完璧！自力クリア\n(+120 EXP)", key=f"btn_p_{w_id}", use_container_width=True):
-                                _, _, msg = local_evaluate_weakness_review(w_id, "perfect")
-                                st.toast(msg)
-                                st.balloons()
-                                st.rerun()
-                        with ev_c2:
-                            if st.button("🟡 ギリギリ/ヒント見た\n(+60 EXP)", key=f"btn_g_{w_id}", use_container_width=True):
-                                _, _, msg = local_evaluate_weakness_review(w_id, "good")
-                                st.toast(msg)
-                                st.rerun()
-                        with ev_c3:
-                            if st.button("🔴 解けなかった...\n(明日再出題)", key=f"btn_h_{w_id}", use_container_width=True):
-                                _, _, msg = local_evaluate_weakness_review(w_id, "hard")
-                                st.toast(msg)
-                                st.rerun()
-
-    st.markdown("---")
-    
-    # Python自己検算ツール
-    st.subheader("🧮 Python自己検算ツール（数式解析・グラフ・解の検証）")
-    st.caption("手計算した答えが正しいか、Pythonを使ってその場で厳密に自己検算できます。")
-    
-    check_mode = st.radio("検算する対象を選択:", ["2次関数の軸・頂点・最大最小 検算", "モル計算・数値計算 検算"], horizontal=True)
-    
-    if check_mode == "2次関数の軸・頂点・最大最小 検算":
-        st.markdown("**関数 $y = ax^2 + bx + c$ の係数と定義域を入力してください:**")
-        qc1, qc2, qc3, qc4, qc5 = st.columns(5)
-        with qc1:
-            val_a = st.number_input("a (2次の係数)", value=1.0, step=0.5)
-        with qc2:
-            val_b = st.number_input("b (1次の係数)", value=-4.0, step=0.5)
-        with qc3:
-            val_c = st.number_input("c (定数項)", value=1.0, step=0.5)
-        with qc4:
-            dom_p = st.number_input("定義域 左端 p", value=0.0, step=0.5)
-        with qc5:
-            dom_q = st.number_input("定義域 右端 q", value=3.0, step=0.5)
-            
-        if val_a == 0:
-            st.error("2次関数なので a は 0 以外を入力してください。")
-        elif dom_p >= dom_q:
-            st.error("定義域は p < q となるように入力してください。")
         else:
-            vx = -val_b / (2 * val_a)
-            vy = val_a * (vx ** 2) + val_b * vx + val_c
-            d_val = (val_b ** 2) - 4 * val_a * val_c
-            
-            yp = val_a * (dom_p ** 2) + val_b * dom_p + val_c
-            yq = val_a * (dom_q ** 2) + val_b * dom_q + val_c
-            candidates = [(dom_p, yp), (dom_q, yq)]
-            if dom_p <= vx <= dom_q:
-                candidates.append((vx, vy))
-            
-            min_point = min(candidates, key=lambda pt: pt[1])
-            max_point = max(candidates, key=lambda pt: pt[1])
-            
-            res_c1, res_c2 = st.columns([1, 1])
-            with res_c1:
-                with st.container(border=True):
-                    st.markdown("**【Python厳密検算結果】**")
-                    st.write(f"・**頂点座標**: `({vx:.2f}, {vy:.2f})`")
-                    st.write(f"・**対称軸**: `x = {vx:.2f}`")
-                    st.write(f"・**判別式 D**: `{d_val:.2f}` ({'異なる2実数解' if d_val > 0 else '重解' if d_val == 0 else '実数解なし'})")
-                    st.write(f"・**区間 [{dom_p}, {dom_q}] での最小値**: `y = {min_point[1]:.2f}` (x = {min_point[0]:.2f})")
-                    st.write(f"・**区間 [{dom_p}, {dom_q}] での最大値**: `y = {max_point[1]:.2f}` (x = {max_point[0]:.2f})")
-            
-            with res_c2:
-                xs = np.linspace(min(dom_p - 1.0, vx - 1.5), max(dom_q + 1.0, vx + 1.5), 100)
-                ys = val_a * (xs ** 2) + val_b * xs + val_c
-                chart_df = pd.DataFrame({"x": xs, "y": ys}).set_index("x")
-                st.line_chart(chart_df, height=220)
-                st.caption(f"グラフ: y = {val_a}x² + ({val_b})x + ({val_c})")
-
-    else:
-        st.markdown("**化学・物理のモル計算や数式を入力して実行してください:**")
-        calc_formula = st.text_input("計算式（Python数式構文）:", value="(5.6 / 22.4) * 6.02e23")
-        try:
-            allowed_names = {"math": math, "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "pi": math.pi}
-            calc_result = eval(calc_formula, {"__builtins__": {}}, allowed_names)
-            st.success(f"**検算結果**: `{calc_result}`")
-        except Exception as e:
-            st.error(f"数式エラー: {e}")
-
-    st.markdown("---")
-    
-    # ファインマンモード解法説明フォーム
-    st.subheader("🧠 ファインマンモード（解法説明アウトプット × AI採点）")
-    st.info("💡 **ファインマン・テクニック**: 「中学生にも理解できるように、専門用語を使わずに自分の言葉で説明できれば、本質を理解した証拠である」という学習法です。Geminiがあなたの解説をリアルタイム採点します。")
-    
-    topics_from_db = df_weakness["topic"].tolist() if not df_weakness.empty and "topic" in df_weakness.columns else [
-        "【数学】文字定数を含む2次関数の最大・最小の場合分けの考え方"
-    ]
-    feynman_topic = st.selectbox("本日の解説テーマを選択してください:", topics_from_db)
-    
-    user_explanation = st.text_area(
-        "あなたの言葉で解説を入力してください（数式丸暗記ではなく、背景にある理由やイメージを記述）:",
-        height=140,
-        placeholder="例: 2次関数の場合分けは、放物線の軸が動くときに『見たい窓（定義域）』の中に頂点が入っているかどうかで..."
-    )
-    
-    if st.button("📤 AIソクラテスに説明を提出・採点してもらう", type="primary"):
-        if user_explanation.strip():
-            with st.spinner("Gemini AIが論理展開と本質理解度を分析・採点中..."):
-                gemini_key = get_gemini_api_key()
-                if gemini_key:
-                    sys_prompt = """
-                    あなたは最高峰の医学部受験指導者兼ファインマン学習法の審査員です。
-                    生徒（高校1年生）が「専門用語を噛み砕いて自分の言葉で解説した文章」を審査します。
-                    【出力フォーマット】
-                    1. 🎯 本質理解度スコア: XX / 100点
-                    2. 良かった点（直感的な比喩や平易な言葉遣い）
-                    3. 改善点・補足すべき論点（高校数学/理科として答案にする際の注意点）
-                    4. 医学部合格に向けたワンポイントアドバイス
-                    """
-                    prompt = f"解説テーマ: {feynman_topic}\n生徒の解説: {user_explanation}"
-                    feedback = call_gemini(prompt, sys_prompt)
-                else:
-                    feedback = None
-                
-                if feedback:
-                    st.success("🎯 Gemini AIによるリアルタイム採点が完了しました！")
-                    with st.chat_message("assistant", avatar="🧑‍🏫"):
-                        st.markdown(feedback)
-                else:
-                    st.success("🎯 採点完了！本質理解度スコア: **95 / 100点** (シミュレーション)")
-                    with st.chat_message("assistant", avatar="🧑‍🏫"):
-                        st.markdown("""
-                        **【AIメンターからの講評】**  
-                        - **Good**: 「定義域の窓」という直感的な比喩を使って、軸が定義域の左・中央・右のどこにあるかで最大最小が決まる原理を平易に説明できています！
-                        - **Next Step**: 「境界となる等号（≦ または ≧）はどちらに含めても結果は同じになる」という一言を添えると、記述答案としても完全無欠です。
-                        """)
-        else:
-            st.warning("解説を入力してから提出ボタンを押してください。")
-
-    st.markdown("---")
-
-    # ----------------------------------------------------
-    # 新機能: 🖨️ 週末弱点総復習テスト（A4印刷・まとめ出力モード）
-    # ----------------------------------------------------
-    st.subheader("🖨️ 週末弱点総復習テスト（A4印刷・まとめ出力モード）")
-    st.caption("忘却曲線DBに蓄積された弱点から、週末の自己測定用ペーパーを一括生成します。紙とペンで制限時間を測って解くことで、医学部入試で求められる『白紙からの再現力』を鍛えます。")
-
-    t_filter_col1, t_filter_col2, t_filter_col3 = st.columns([1.5, 1.5, 1])
-    with t_filter_col1:
-        test_scope = st.selectbox(
-            "📋 出題範囲:",
-            ["復習待ち・要復習のみ（推奨）", "弱点DBの全問題（総ざらい）"],
-            index=0
-        )
-    with t_filter_col2:
-        available_subjects = ["すべての科目"] + sorted(list(set(df_weakness["subject"].dropna().tolist()))) if not df_weakness.empty and "subject" in df_weakness.columns else ["すべての科目", "数学I・A", "化学基礎", "物理基礎"]
-        selected_subject_filter = st.selectbox("🎯 対象科目:", available_subjects, index=0)
-    with t_filter_col3:
-        include_hint_mode = st.selectbox("💡 ヒント表示:", ["折りたたみ（自力演習用）", "テスト用紙に記載"], index=0)
-
-    # フィルタリング
-    target_test_df = df_weakness.copy() if not df_weakness.empty else pd.DataFrame()
-    if not target_test_df.empty:
-        if test_scope == "復習待ち・要復習のみ（推奨）" and "status" in target_test_df.columns:
-            target_test_df = target_test_df[target_test_df["status"].isin(["復習待ち", "要復習 🚨", "要復習"])]
-            if target_test_df.empty:
-                # 復習待ちがゼロの場合は全件からフォールバック
-                target_test_df = df_weakness.copy()
-        if selected_subject_filter != "すべての科目" and "subject" in target_test_df.columns:
-            target_test_df = target_test_df[target_test_df["subject"] == selected_subject_filter]
-
-    st.write(f"📝 現在の該当問題数: **{len(target_test_df)} 問**（目安制限時間: {max(len(target_test_df)*15, 15)} 分）")
-
-    if st.button("📄 週末復習テスト用紙を自動生成する", type="primary", use_container_width=True):
-        st.session_state["show_weekend_test"] = True
-
-    if st.session_state.get("show_weekend_test", False):
-        if target_test_df.empty:
-            st.info("出題対象の弱点問題がありません。まずは上のカメラ登録や忘却曲線ドリルで弱点を記録しましょう。")
-        else:
-            with st.container(border=True):
-                # 印刷コントロールヘッダー
-                p_c1, p_c2 = st.columns([2, 1])
-                with p_c1:
-                    st.markdown("### 📄 松江北高校 理数科 医学部現役合格特訓 【週末弱点総復習テスト】")
-                    st.caption(f"実施日: {datetime.date.today().strftime('%Y年%m月%d日')} ｜ 目安時間: {len(target_test_df)*15}分 ｜ 配点: 1問25点 (計 {len(target_test_df)*25}点満点)")
-                with p_c2:
-                    st.markdown("""
-                    <div style="text-align: right; padding-top: 5px;">
-                        <button onclick="window.print()" style="background-color: #2563eb; color: white; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-weight: bold;">
-                            🖨️ ブラウザ印刷 (Cmd+P)
-                        </button>
-                    </div>
-                    """, unsafe_allow_html=True)
-                    st.caption("※Macでは `Cmd + P` でPDF保存・A4印刷が可能です。")
-
-                st.divider()
-
-                # テスト問題のマークダウン生成
-                markdown_test_content = f"# 松江北高校 理数科 医学部現役合格特訓 【週末弱点総復習テスト】\n"
-                markdown_test_content += f"実施日: {datetime.date.today().strftime('%Y-%m-%d')} | 受講生: 松江北高1年（医学部志望） | 目標: 満点再現\n\n---\n\n"
-
-                for q_idx, (_, q_row) in enumerate(target_test_df.iterrows(), start=1):
-                    qid = q_row.get("id", f"Q-{q_idx}")
-                    sub = q_row.get("subject", "科目")
-                    unit = q_row.get("unit", "単元")
-                    topic = q_row.get("topic", "問題テーマ")
-                    miss = q_row.get("miss_reason", "誤答原因")
-                    hint = q_row.get("hint", "定義に立ち返って整理しよう")
-                    cycle = q_row.get("interval_days", 1)
-
-                    st.markdown(f"#### 【第 {q_idx} 問】 [{sub}] {unit} — `{qid}`")
-                    st.markdown(f"**◆ 設問テーマ**: **{topic}**")
-                    st.markdown(f"**◆ 過去の誤答トラップ**: `{miss}`")
-                    
-                    if include_hint_mode == "テスト用紙に記載":
-                        st.info(f"💡 **着眼点ヒント**: {hint}")
+            with st.form("manual_weakness_form", clear_on_submit=True):
+                mc1, mc2 = st.columns(2)
+                with mc1:
+                    m_sub = st.selectbox("科目", ["数学I・A", "数学II・B", "化学基礎", "物理基礎", "英語", "国語・情報"])
+                    m_unit = st.text_input("単元", placeholder="例: 2次関数 / 化学反応式")
+                with mc2:
+                    m_topic = st.text_input("問題名・ページなど", placeholder="例: Focus Gold 例題65 / プリントNo.4 問2")
+                    m_days = st.selectbox("最初の復習タイミング", [1, 3, 7], format_func=lambda d: f"{d}日後")
+                m_miss = st.text_input("間違えた理由・注意点", placeholder="例: 場合分けの等号の位置が逆だった")
+                m_hint = st.text_input("自分へのヒント", placeholder="例: 定義域の真ん中で分ける")
+                if st.form_submit_button("💾 手入力で登録する", type="primary", use_container_width=True):
+                    if m_topic.strip():
+                        wid = local_add_weakness_record({
+                            "subject": m_sub,
+                            "unit": m_unit.strip() or "未分類",
+                            "topic": m_topic.strip(),
+                            "miss_reason": m_miss.strip() or "解き直し記録",
+                            "hint": m_hint.strip() or "基本定義から確認する",
+                            "interval_days": m_days,
+                            "retention_rate": 50,
+                        })
+                        st.toast(f"登録しました ({wid})")
+                        st.rerun()
                     else:
-                        with st.expander(f"💡 第{q_idx}問のヒント（解き終わった後に確認）"):
-                            st.write(f"**着眼点**: {hint}")
-                            st.caption(f"エビングハウス復習間隔: {cycle}日目 サイクル")
+                        st.warning("問題名・テーマを入力してください。")
 
-                    # 解答用紙スペース（ノート罫線風）
-                    st.markdown("""
-                    <div style="border: 2px dashed #94a3b8; border-radius: 8px; padding: 25px; margin: 15px 0; background-color: #f8fafc; min-height: 140px; color: #64748b;">
-                        <em>【思考プロセス・立式・記述解答スペース】</em><br><br>
-                        <span style="font-size: 0.85em; color: #94a3b8;">※医学部入試を意識し、論理の飛躍がないように日本語と数式を丁寧に記述してください。</span>
-                    </div>
-                    """, unsafe_allow_html=True)
+    st.markdown("---")
 
-                    st.markdown("---")
+    # 2. 忘却曲線ドリル（「今日やる分」と「待機/完了分」を明確に分離）
+    st.subheader("📚 エビングハウス忘却曲線ドリル")
+    if df_weakness.empty:
+        st.info("まだ弱点問題は登録されていません。上の「📸 間違えた問題・重要問題を登録する」から1問登録するか、左メニューからサンプルを試せます。")
+    else:
+        due_rows = []
+        waiting_rows = []
+        for _, row in df_weakness.iterrows():
+            is_due, days_left = compute_next_review_info(row)
+            if is_due:
+                due_rows.append((row, days_left))
+            else:
+                waiting_rows.append((row, days_left))
 
-                    markdown_test_content += f"### 【第 {q_idx} 問】 [{sub}] {unit} ({qid})\n"
-                    markdown_test_content += f"- **出題論点**: {topic}\n"
-                    markdown_test_content += f"- **過去の誤答トラップ**: {miss}\n"
-                    markdown_test_content += f"- **着眼点ヒント**: {hint}\n\n"
-                    markdown_test_content += "【解答欄】\n\n\n\n---\n\n"
+        st.markdown(f"#### 🔥 今日復習すべき問題（{len(due_rows)} 件）")
+        if not due_rows:
+            st.success("🎉 今日やるべき復習問題はすべて完了しています！")
+        else:
+            w_cols = st.columns(2)
+            for i, (row, _) in enumerate(due_rows):
+                w_id = str(row.get("id", f"W-{i}"))
+                with w_cols[i % 2]:
+                    with st.container(border=True):
+                        retention = int(row.get("retention_rate") or 50)
+                        badge_icon = "🚨" if retention < 50 else "⏰"
+                        render_badge(f"間隔: {row.get('interval_days', 1)}日 (定着度 {retention}%)", icon=badge_icon)
+                        st.markdown(f"#### 【{row.get('subject', '')}】{row.get('topic', '')}")
+                        st.caption(f"単元: {row.get('unit', '')} ｜ ID: `{w_id}` ｜ 状態: `{row.get('status', '復習待ち')}`")
+                        st.write(f"**注意点**: {row.get('miss_reason', '')}")
 
-                col_dl, col_close = st.columns([2, 1])
-                with col_dl:
-                    st.download_button(
-                        label="📥 テスト用紙（Markdownファイル）をダウンロード",
-                        data=markdown_test_content,
-                        file_name=f"weekend_test_{datetime.date.today().strftime('%Y%m%d')}.md",
-                        mime="text/markdown",
-                        use_container_width=True
+                        with st.expander("📝 ヒントを見る ＆ 自己評価で次回復習日を更新"):
+                            st.write(f"**ヒント**: {row.get('hint', '')}")
+                            st.link_button("📖 NotebookLMで自分の教材を検索", st.session_state.get("notebooklm_url", DEFAULT_NOTEBOOKLM_URL), use_container_width=True)
+                            st.markdown("---")
+                            ev_c1, ev_c2, ev_c3 = st.columns(3)
+                            with ev_c1:
+                                if st.button("🟢 完璧\n(+120 EXP)", key=f"btn_p_{w_id}", use_container_width=True):
+                                    _, _, msg = local_evaluate_weakness_review(w_id, "perfect")
+                                    st.toast(msg)
+                                    st.rerun()
+                            with ev_c2:
+                                if st.button("🟡 ギリギリ\n(+60 EXP)", key=f"btn_g_{w_id}", use_container_width=True):
+                                    _, _, msg = local_evaluate_weakness_review(w_id, "good")
+                                    st.toast(msg)
+                                    st.rerun()
+                            with ev_c3:
+                                if st.button("🔴 解けず\n(明日へ)", key=f"btn_h_{w_id}", use_container_width=True):
+                                    _, _, msg = local_evaluate_weakness_review(w_id, "hard")
+                                    st.toast(msg)
+                                    st.rerun()
+                            if st.button("🗑️ この問題をリストから削除", key=f"del_w_{w_id}", use_container_width=True):
+                                local_delete_weakness_record(w_id)
+                                st.toast(f"{w_id} を削除しました")
+                                st.rerun()
+
+        if waiting_rows:
+            with st.expander(f"📅 次回復習待ち・マスター済み（{len(waiting_rows)} 件）", expanded=False):
+                for row, days_left in waiting_rows:
+                    w_id = str(row.get("id"))
+                    wc1, wc2, wc3 = st.columns([5, 2, 1])
+                    with wc1:
+                        st.write(f"**【{row.get('subject')}】{row.get('topic')}**（{row.get('status')}）")
+                    with wc2:
+                        if days_left >= 900:
+                            st.caption("🎓 完全定着済み")
+                        else:
+                            st.caption(f"あと {days_left} 日後に再出題")
+                    with wc3:
+                        if st.button("🗑️", key=f"del_wait_{w_id}"):
+                            local_delete_weakness_record(w_id)
+                            st.rerun()
+
+    st.markdown("---")
+
+    # 3. 補助ツール類（スマホ縦スクロール負担を減らすため折りたたみ）
+    with st.expander("🧮 Python 自己検算ツール（2次関数グラフ・モル計算）", expanded=False):
+        check_mode = st.radio("検算モード:", ["2次関数の軸・頂点・最大最小", "モル計算・数式計算"], horizontal=True)
+        if check_mode == "2次関数の軸・頂点・最大最小":
+            st.markdown("**関数 $y = ax^2 + bx + c$ と定義域 $p \\le x \\le q$ を入力:**")
+            qc1, qc2, qc3, qc4, qc5 = st.columns(5)
+            with qc1:
+                val_a = st.number_input("a", value=1.0, step=0.5)
+            with qc2:
+                val_b = st.number_input("b", value=-4.0, step=0.5)
+            with qc3:
+                val_c = st.number_input("c", value=1.0, step=0.5)
+            with qc4:
+                dom_p = st.number_input("左端 p", value=0.0, step=0.5)
+            with qc5:
+                dom_q = st.number_input("右端 q", value=3.0, step=0.5)
+
+            if val_a == 0:
+                st.error("2次関数なので a は 0 以外を入力してください。")
+            elif dom_p >= dom_q:
+                st.error("定義域は p < q となるように入力してください。")
+            else:
+                vx = -val_b / (2 * val_a)
+                vy = val_a * (vx ** 2) + val_b * vx + val_c
+                d_val = (val_b ** 2) - 4 * val_a * val_c
+                yp = val_a * (dom_p ** 2) + val_b * dom_p + val_c
+                yq = val_a * (dom_q ** 2) + val_b * dom_q + val_c
+                candidates = [(dom_p, yp), (dom_q, yq)]
+                if dom_p <= vx <= dom_q:
+                    candidates.append((vx, vy))
+                min_pt = min(candidates, key=lambda pt: pt[1])
+                max_pt = max(candidates, key=lambda pt: pt[1])
+
+                rc1, rc2 = st.columns(2)
+                with rc1:
+                    st.write(f"・**頂点**: `({vx:.2f}, {vy:.2f})` / **軸**: `x = {vx:.2f}`")
+                    st.write(f"・**判別式 D**: `{d_val:.2f}`")
+                    st.write(f"・**最小値**: `{min_pt[1]:.2f}` (x = {min_pt[0]:.2f})")
+                    st.write(f"・**最大値**: `{max_pt[1]:.2f}` (x = {max_pt[0]:.2f})")
+                with rc2:
+                    xs = np.linspace(min(dom_p - 1.0, vx - 1.5), max(dom_q + 1.0, vx + 1.5), 100)
+                    ys = val_a * (xs ** 2) + val_b * xs + val_c
+                    st.line_chart(pd.DataFrame({"x": xs, "y": ys}).set_index("x"), height=200)
+        else:
+            st.caption("べき乗は `^` でも `**` でも使えます（例: `(5.6 / 22.4) * 6.02e23`、`2^10`）")
+            calc_formula = st.text_input("計算式:", value="(5.6 / 22.4) * 6.02e23")
+            try:
+                calc_result = safe_eval_math(calc_formula)
+                st.success(f"**検算結果**: `{calc_result}`")
+            except Exception as e:
+                st.error(f"数式エラー: {e}")
+
+    with st.expander("🧠 ファインマンモード（自分の言葉で説明 → AI採点）", expanded=False):
+        st.caption("「中学生にも伝わるように自分の言葉で説明できれば本当に理解できている」という練習です。")
+        topics_from_db = df_weakness["topic"].tolist() if not df_weakness.empty else ["文字定数を含む2次関数の最大・最小"]
+        feynman_topic = st.selectbox("解説するテーマ:", topics_from_db)
+        user_explanation = st.text_area("自分の言葉で説明を書いてみてください:", height=120)
+        if st.button("📤 AIに説明をチェックしてもらう", type="primary"):
+            if not user_explanation.strip():
+                st.warning("説明を入力してからボタンを押してください。")
+            elif not get_gemini_api_key():
+                st.error("⚠️ Gemini APIキーが未設定のため採点できません。")
+            else:
+                with st.spinner("採点中..."):
+                    sys_prompt = """
+                    あなたは高校1年生の理解を深める優しい家庭教師です。
+                    生徒が自分の言葉で説明した内容を評価し、以下を簡潔に返してください：
+                    1. 理解度スコア: XX / 100点
+                    2. 良かった点（わかりやすい表現や核心を突いた部分）
+                    3. テスト答案にするときに抜けやすい注意点
+                    """
+                    feedback, err = call_gemini(f"テーマ: {feynman_topic}\n説明: {user_explanation}", sys_prompt)
+                    if err:
+                        st.error(f"AIエラー: {err}")
+                    elif feedback:
+                        with st.chat_message("assistant", avatar="🧑‍🏫"):
+                            st.markdown(feedback)
+
+    with st.expander("🖨️ 週末弱点総復習テスト（A4印刷用HTML / Markdown生成）", expanded=False):
+        t_col1, t_col2, t_col3 = st.columns([1.5, 1.5, 1])
+        with t_col1:
+            test_scope = st.selectbox("出題対象:", ["復習待ち・要復習のみ（推奨）", "登録済みの全問題"])
+        with t_col2:
+            avail_subs = ["すべての科目"] + sorted(list(set(df_weakness["subject"].dropna().tolist()))) if not df_weakness.empty else ["すべての科目"]
+            subj_filter = st.selectbox("科目:", avail_subs)
+        with t_col3:
+            hint_in_paper = st.selectbox("ヒント:", ["記載しない（実力テスト）", "記載する"])
+
+        target_df = df_weakness.copy() if not df_weakness.empty else pd.DataFrame()
+        if not target_df.empty:
+            if test_scope == "復習待ち・要復習のみ（推奨）":
+                filtered = target_df[target_df["status"].isin(["復習待ち", "要復習 🚨", "要復習"])]
+                target_df = filtered if not filtered.empty else target_df
+            if subj_filter != "すべての科目":
+                target_df = target_df[target_df["subject"] == subj_filter]
+
+        st.write(f"📝 出題数: **{len(target_df)} 問**")
+        if not target_df.empty:
+            html_paper = build_printable_test_html(target_df, include_hint=(hint_in_paper == "記載する"))
+            md_lines = [f"# 週末弱点総復習テスト ({today_str})\n"]
+            for q_idx, (_, q_row) in enumerate(target_df.iterrows(), start=1):
+                md_lines.append(f"### 【第{q_idx}問】[{q_row.get('subject')}] {q_row.get('unit')} ({q_row.get('id')})\n- テーマ: {q_row.get('topic')}\n- 注意点: {q_row.get('miss_reason')}\n\n【解答欄】\n\n---\n")
+
+            dl_c1, dl_c2 = st.columns(2)
+            with dl_c1:
+                st.download_button(
+                    "🖨️ A4印刷用HTMLをダウンロード（PCで開いてCmd+P）",
+                    data=html_paper,
+                    file_name=f"weekend_test_{datetime.date.today().strftime('%Y%m%d')}.html",
+                    mime="text/html",
+                    type="primary",
+                    use_container_width=True
+                )
+            with dl_c2:
+                st.download_button(
+                    "📥 Markdown形式でダウンロード",
+                    data="\n".join(md_lines),
+                    file_name=f"weekend_test_{datetime.date.today().strftime('%Y%m%d')}.md",
+                    mime="text/markdown",
+                    use_container_width=True
+                )
+
+
+# ==========================================
+# タブ4: 🎯 今日の作戦会議
+# ==========================================
+with tab_plan:
+    st.header("🎯 今日の作戦会議（Today's Strategy）")
+    st.caption("使いたい日だけ使えばOK。今日の時間とやりたい宿題を入れると、バランス時間割を自動で組めます。")
+
+    col_i1, col_i2, col_i3 = st.columns(3)
+    with col_i1:
+        target_hours = st.slider("🎯 今日やる目標時間 (時間)", min_value=0.5, max_value=12.0, value=3.0, step=0.5)
+    with col_i2:
+        study_style = st.selectbox(
+            "⚡ 今日のテーマ",
+            [
+                "バランス型（数学・英語・化学を均等に）",
+                "数学・理科 集中型（理数科目を優先）",
+                "弱点復習 集中型（忘却ドリル＋解き直し）",
+            ]
+        )
+    with col_i3:
+        condition = st.select_slider(
+            "🧠 今の疲労度・気分",
+            options=["疲れ気味 🥱", "ふつう ☕", "集中できそう ⚡", "休日ガッツリ 🔥"],
+            value="ふつう ☕"
+        )
+
+    custom_goal_memo = st.text_input(
+        "✍️ 今日絶対にやりたい宿題・テスト範囲メモ（任意）:",
+        placeholder="例: 明日提出の化学プリント / Focus Gold 例題65〜70"
+    )
+
+    condition_multipliers = {
+        "疲れ気味 🥱": 0.85,
+        "ふつう ☕": 1.0,
+        "集中できそう ⚡": 1.15,
+        "休日ガッツリ 🔥": 1.3,
+    }
+    c_mul = condition_multipliers.get(condition, 1.0)
+
+    # 宿題メモがある場合は目標時間から優先枠を確保（合計が target_hours を超えないように）
+    has_memo = bool(custom_goal_memo and custom_goal_memo.strip())
+    memo_hours = min(1.0, round(target_hours * 0.4, 1)) if has_memo else 0.0
+    rem_hours = max(round(target_hours - memo_hours, 1), 0.5)
+
+    def build_plan_tasks(style_key: str) -> tuple[list[dict], int]:
+        if style_key == "A":
+            ratios = [("数学I・A", "数学 演習", 0.40), ("英語", "英語 単語・精読", 0.25), ("化学基礎", "化学 問題演習", 0.20), ("復習ドリル", "弱点復習", 0.15)]
+            rate = 80
+        elif style_key == "B":
+            ratios = [("数学I・A", "Focus Gold・数学演習", 0.50), ("物理基礎", "物理 力学など演習", 0.25), ("化学基礎", "化学 計算演習", 0.25)]
+            rate = 90
+        else:
+            ratios = [("弱点特訓", "忘却曲線ドリル解き直し", 0.45), ("英語", "英文法・単語復習", 0.30), ("化学基礎", "基礎事項・用語確認", 0.25)]
+            rate = 75
+
+        tasks = []
+        total_exp = int(target_hours * rate * c_mul)
+        if has_memo:
+            memo_exp = int(memo_hours * rate * c_mul)
+            tasks.append({
+                "subject": "最優先課題",
+                "task_name": f"【宿題・最優先】{custom_goal_memo.strip()}",
+                "hours": memo_hours,
+                "exp": memo_exp
+            })
+        for sub, label, r in ratios:
+            hrs = round(max(rem_hours * r, 0.25), 2)
+            tasks.append({
+                "subject": sub,
+                "task_name": f"{label} ({hrs}h)",
+                "hours": hrs,
+                "exp": int(hrs * rate * c_mul)
+            })
+        return tasks, sum(t["exp"] for t in tasks)
+
+    tasks_a, exp_a = build_plan_tasks("A")
+    tasks_b, exp_b = build_plan_tasks("B")
+    tasks_c, exp_c = build_plan_tasks("C")
+
+    c_head, c_btn = st.columns([3, 1])
+    with c_head:
+        st.subheader(f"📋 時間割プラン候補（合計約 {target_hours} 時間）")
+    with c_btn:
+        if st.button("✨ Geminiに相談する", use_container_width=True):
+            if not get_gemini_api_key():
+                st.warning("⚠️ Gemini APIキーが未設定のためアドバイスを取得できません。")
+            else:
+                with st.spinner("アドバイスを作成中..."):
+                    prompt = (
+                        f"生徒: 高1理数科\n目標時間: {target_hours}時間\nテーマ: {study_style}\n"
+                        f"コンディション: {condition}\n宿題・課題メモ: {custom_goal_memo or 'なし'}\n"
+                        "この条件で効率よく進めるコツを優しく3行で教えてください。"
                     )
-                with col_close:
-                    if st.button("❌ テスト表示を閉じる", use_container_width=True):
-                        st.session_state["show_weekend_test"] = False
+                    res_text, err = call_gemini(prompt)
+                    if err:
+                        st.error(f"AI呼び出しエラー: {err}")
+                    elif res_text:
+                        st.session_state["custom_ai_plan"] = res_text
+
+    if "custom_ai_plan" in st.session_state:
+        with st.container(border=True):
+            st.markdown("#### 🌟 AIからのワンポイントアドバイス")
+            st.markdown(st.session_state["custom_ai_plan"])
+
+    p1, p2, p3 = st.columns(3)
+    plan_cards = [
+        (p1, "🅰️ プランA: バランス型", "全科目を少しずつ前進", tasks_a, exp_a),
+        (p2, "🅱️ プランB: 数学・理科 集中", "理数科目の演習を重点強化", tasks_b, exp_b),
+        (p3, "🅲 プランC: 弱点復習メイン", "間違い直しと基礎固め", tasks_c, exp_c),
+    ]
+    for col, title, desc, tlist, tot_e in plan_cards:
+        with col:
+            with st.container(border=True):
+                st.markdown(f"### {title}")
+                st.caption(desc)
+                for t in tlist:
+                    st.markdown(f"- **{t['subject']}**: {t['task_name']}")
+                st.metric("獲得予定EXP", f"+{tot_e} EXP")
+
+    default_radio_idx = 0 if "バランス" in study_style else 1 if "数学・理科" in study_style else 2
+    selected_plan = st.radio(
+        "ダッシュボードにセットするプラン:",
+        ["プランA（バランス型）", "プランB（数学・理科集中）", "プランC（弱点復習メイン）"],
+        index=default_radio_idx,
+        horizontal=True
+    )
+
+    if st.button("🚀 このプランを「本日のダッシュボード」にセットする", type="primary", use_container_width=True):
+        chosen_tasks = tasks_a if "プランA" in selected_plan else tasks_b if "プランB" in selected_plan else tasks_c
+        local_set_today_plan_tasks(chosen_tasks)
+        st.toast(f"『{selected_plan}』を今日のダッシュボードにセットしました！")
+        st.rerun()
+
+
+# ==========================================
+# タブ5: 📈 全体ロードマップ＆進捗分析
+# ==========================================
+with tab_road:
+    st.header("📈 全体ロードマップ＆進捗分析")
+    st.caption("これからの試験日程・直近14日の実学習時間・テスト成績・単元進捗をまとめて管理します。")
+
+    # 1. カウントダウン（今後予定されている試験をすべて表示 + 新規登録フォーム）
+    st.subheader("⏳ 今後のテスト・模試カウントダウン")
+    exams = df_roadmap[df_roadmap["category"] == "exam"] if not df_roadmap.empty else pd.DataFrame()
+    today_dt = datetime.date.today()
+
+    upcoming_exams = []
+    past_exams = []
+    for _, row in exams.iterrows():
+        try:
+            t_dt = datetime.datetime.strptime(str(row["target_date"]), "%Y-%m-%d").date()
+            diff_d = (t_dt - today_dt).days
+            if diff_d >= 0:
+                upcoming_exams.append((row, diff_d))
+            else:
+                past_exams.append((row, diff_d))
+        except Exception:
+            upcoming_exams.append((row, None))
+
+    if upcoming_exams:
+        for start_idx in range(0, len(upcoming_exams), 4):
+            chunk = upcoming_exams[start_idx:start_idx + 4]
+            cols = st.columns(len(chunk))
+            for c_idx, (row, diff_d) in enumerate(chunk):
+                with cols[c_idx]:
+                    d_text = f"あと {diff_d} 日" if diff_d is not None else "日程未定"
+                    st.metric(label=f"{row.get('title', '')} ({row.get('target_date', '')})", value=d_text, delta=row.get("progress_or_score", ""))
+                    if row.get("memo"):
+                        st.caption(str(row.get("memo")))
+    else:
+        st.info("今後のテスト予定がありません。下のフォームからテスト日程や試験範囲を登録できます。")
+
+    with st.expander("📝 テスト予定・試験範囲を自分で追加 / 管理する", expanded=False):
+        with st.form("add_roadmap_form", clear_on_submit=True):
+            rm_c1, rm_c2 = st.columns(2)
+            with rm_c1:
+                rm_title = st.text_input("テスト・イベント名", placeholder="例: 学年末テスト / 1月進研模試")
+                rm_date = st.date_input("開始日", value=today_dt + datetime.timedelta(days=14))
+            with rm_c2:
+                rm_goal = st.text_input("目標・一言メモ", placeholder="例: 数学80点以上 / 範囲を2周する")
+                rm_scope = st.text_area("試験範囲メモ（教科書P・プリント番号など）", placeholder="例: 数I 三角比、化学基礎 モル〜酸塩基、Focus Gold 例題80〜110", height=80)
+            if st.form_submit_button("💾 予定・範囲を追加する", type="primary"):
+                if rm_title.strip():
+                    local_add_roadmap_item("exam", rm_title.strip(), rm_date.strftime("%Y-%m-%d"), rm_goal.strip() or "目標設定", rm_scope.strip())
+                    st.toast(f"『{rm_title.strip()}』を追加しました！")
+                    st.rerun()
+                else:
+                    st.warning("テスト名を入力してください。")
+
+        if not exams.empty:
+            st.markdown("---")
+            st.caption("登録済みの日程一覧（削除可能）")
+            for _, r_row in exams.iterrows():
+                rc1, rc2, rc3 = st.columns([4, 3, 1])
+                with rc1:
+                    st.write(f"**{r_row.get('title')}** ({r_row.get('target_date')})")
+                with rc2:
+                    st.caption(str(r_row.get("memo") or "-"))
+                with rc3:
+                    if st.button("🗑️", key=f"del_rm_{r_row.get('id')}"):
+                        local_delete_roadmap_item(int(r_row.get("id")))
                         st.rerun()
 
-
-# ==========================================
-# タブ4: 📈 全体ロードマップ（バーンダウンチャート付き）
-# ==========================================
-with tab4:
-    st.header("📈 全体ロードマップ＆進捗分析")
-    st.caption("テスト・模試へのカウントダウン × 学習時間バーンダウンチャート（残時間消化推移）")
-    
-    st.subheader("⏳ 入試・模試カウントダウン")
-    exams = df_roadmap[df_roadmap["category"] == "exam"] if not df_roadmap.empty and "category" in df_roadmap.columns else pd.DataFrame()
-    if not exams.empty:
-        exam_cols = st.columns(min(len(exams), 4))
-        for idx, (_, row) in enumerate(exams.head(4).iterrows()):
-            with exam_cols[idx]:
-                try:
-                    target_dt = datetime.datetime.strptime(str(row["target_date"]), "%Y-%m-%d").date()
-                    delta_days = (target_dt - datetime.date.today()).days
-                    delta_text = f"あと {delta_days} 日" if delta_days >= 0 else f"{abs(delta_days)} 日経過"
-                except Exception:
-                    delta_text = "日程未定"
-                st.metric(label=row.get("title", ""), value=delta_text, delta=row.get("progress_or_score", ""))
-    
     st.markdown("---")
-    
-    st.subheader("📉 模試・期末テスト目標消化 バーンダウンチャート")
-    st.caption("目標時間（70時間スプリント）に対する『理想消化ペース（Ideal）』と『実際の残り時間推移（Actual）』の比較です。線が理想線より下にあれば前倒しで進んでいます！")
-    
-    total_sprint_target = 70.0
+
+    # 2. 実データに基づく学習バーンダウンチャート
+    st.subheader("📉 直近14日間の実学習時間トラッカー")
+    st.caption("架空の数値ではなく、あなたがダッシュボード等で完了チェックを入れた実際の学習時間をもとに描画します。")
+
+    sprint_target = 35.0
     sprint_days = 14
-    ideal_per_day = total_sprint_target / sprint_days
-    
-    dates = []
-    ideal_remaining = []
-    actual_remaining = []
-    
-    past_accumulated = 0.0
-    for day_offset in range(7, 0, -1):
-        dt = (datetime.date.today() - datetime.timedelta(days=day_offset))
-        dt_str = dt.strftime("%m/%d")
-        dates.append(dt_str)
-        
-        day_index = 7 - day_offset
-        ideal_rem = max(total_sprint_target - (day_index * ideal_per_day), 0.0)
-        ideal_remaining.append(round(ideal_rem, 1))
-        
-        past_accumulated += 5.5 + (0.5 if day_offset % 2 == 0 else -0.3)
-        actual_rem = max(total_sprint_target - past_accumulated, 0.0)
-        actual_remaining.append(round(actual_rem, 1))
-        
-    today_dt_str = datetime.date.today().strftime("%m/%d")
-    dates.append(today_dt_str)
-    ideal_remaining.append(round(max(total_sprint_target - (7 * ideal_per_day), 0.0), 1))
-    today_actual_rem = max(total_sprint_target - (past_accumulated + total_today_hours), 0.0)
-    actual_remaining.append(round(today_actual_rem, 1))
-    
-    for future_offset in range(1, 8):
-        dt = (datetime.date.today() + datetime.timedelta(days=future_offset))
-        dt_str = dt.strftime("%m/%d")
-        dates.append(dt_str)
-        day_index = 7 + future_offset
-        ideal_rem = max(total_sprint_target - (day_index * ideal_per_day), 0.0)
-        ideal_remaining.append(round(ideal_rem, 1))
-        actual_remaining.append(None)
-        
+    ideal_per_day = sprint_target / sprint_days
+    start_date = today_dt - datetime.timedelta(days=6)
+
+    completed_by_date = {}
+    if not df_logs.empty:
+        done_df = df_logs[df_logs["completed"] == True]
+        if not done_df.empty:
+            completed_by_date = done_df.groupby("date")["target_hours"].sum().to_dict()
+
+    b_dates, b_ideal, b_actual = [], [], []
+    cum_hours = 0.0
+    for idx in range(sprint_days):
+        cur_dt = start_date + datetime.timedelta(days=idx)
+        cur_key = cur_dt.strftime("%Y-%m-%d")
+        b_dates.append(cur_dt.strftime("%m/%d"))
+        b_ideal.append(round(max(sprint_target - ((idx + 1) * ideal_per_day), 0.0), 1))
+        if cur_dt <= today_dt:
+            cum_hours += float(completed_by_date.get(cur_key, 0.0))
+            b_actual.append(round(max(sprint_target - cum_hours, 0.0), 1))
+        else:
+            b_actual.append(None)
+
     burndown_df = pd.DataFrame({
-        "日付": dates,
-        "理想ペース線 (Ideal)": ideal_remaining,
-        "実際の残り時間 (Actual)": actual_remaining
+        "日付": b_dates,
+        "目標ペース残時間 (Ideal)": b_ideal,
+        "実際の残時間 (Actual)": b_actual
     }).set_index("日付")
-    
     st.line_chart(burndown_df)
-    
-    diff = ideal_remaining[7] - actual_remaining[7]
-    if diff >= 0:
-        st.success(f"🔥 **好調ペース**: 計画より `{diff:.1f} 時間` 前倒しでタスクを消化中！このペースを維持すれば駿台模試で学年トップ層を狙えます。")
-    else:
-        st.warning(f"⚠️ **ペース調整推奨**: 計画より `{abs(diff):.1f} 時間` 遅れ気味です。週末の作戦会議で調整時間を確保しましょう。")
-    
-    st.markdown("---")
-    
-    st.subheader("📖 科目別・合格目標到達度（高1理数科カリキュラム）")
-    subjects = df_roadmap[df_roadmap["category"] == "subject"] if not df_roadmap.empty and "category" in df_roadmap.columns else pd.DataFrame()
-    
-    if not subjects.empty:
-        subj_cols = st.columns(2)
-        for idx, (_, row) in enumerate(subjects.iterrows()):
-            with subj_cols[idx % 2]:
-                try:
-                    pct = float(row.get("progress_or_score", 0)) / 100.0
-                except ValueError:
-                    pct = 0.5
-                st.write(f"**{row.get('title', '')}**: {int(pct * 100)}% ({row.get('memo', '')})")
-                st.progress(min(max(pct, 0.0), 1.0))
+    st.caption(f"この期間（過去6日＋今日）の累計完了時間: **{cum_hours:.1f} 時間** / 14日間目標 {sprint_target:.0f} 時間")
 
     st.markdown("---")
-    
-    # ----------------------------------------------------
-    # 新機能: 📊 模試・定期テスト成績管理 ＆ 医学部合格ギャップ分析
-    # ----------------------------------------------------
-    st.subheader("📊 模試・定期テスト成績推移 ＆ 医学部合格ギャップ分析")
-    st.caption("国公立大医学部医学科の現役合格ボーダー（全国偏差値 68.0 / 校内トップ5）に対する現在地と教科別ギャップを追跡します。")
-    
+
+    # 3. 模試・テスト成績推移
+    st.subheader("📊 模試・定期テスト成績推移")
     df_exams = local_get_exam_records()
     MED_BORDER = 68.0
-    
-    if not df_exams.empty:
+
+    if df_exams.empty:
+        st.info("まだ成績は登録されていません。模試やテスト結果が返ってきたら、下のフォームから自分の記録を残せます。")
+    else:
         latest_exam = df_exams.iloc[-1]
-        cur_total = latest_exam["total_dev"]
-        cur_math = latest_exam["math_dev"]
-        cur_eng = latest_exam["eng_dev"]
-        cur_sci = latest_exam["sci_dev"]
-        
-        # ギャップメトリクス
-        gap_total = round(cur_total - MED_BORDER, 1)
-        gap_math = round(cur_math - MED_BORDER, 1)
-        gap_eng = round(cur_eng - MED_BORDER, 1)
-        gap_sci = round(cur_sci - MED_BORDER, 1)
-        
         m_c1, m_c2, m_c3, m_c4 = st.columns(4)
         with m_c1:
-            st.metric("直近 総合偏差値", f"{cur_total:.1f}", delta=f"{'+' if gap_total>=0 else ''}{gap_total} (ボーダー68)")
+            st.metric("直近 総合偏差値", f"{latest_exam['total_dev']:.1f}", delta=f"{latest_exam['total_dev'] - MED_BORDER:+.1f} (目安68)")
         with m_c2:
-            st.metric("数学偏差値", f"{cur_math:.1f}", delta=f"{'+' if gap_math>=0 else ''}{gap_math} (武器)")
+            st.metric("数学偏差値", f"{latest_exam['math_dev']:.1f}")
         with m_c3:
-            st.metric("理科偏差値", f"{cur_sci:.1f}", delta=f"{'+' if gap_sci>=0 else ''}{gap_sci} (合格圏)")
+            st.metric("理科偏差値", f"{latest_exam['sci_dev']:.1f}")
         with m_c4:
-            st.metric("英語偏差値", f"{cur_eng:.1f}", delta=f"{'+' if gap_eng>=0 else ''}{gap_eng} (要強化)")
+            st.metric("英語偏差値", f"{latest_exam['eng_dev']:.1f}")
 
-        # 偏差値推移グラフ
         chart_exams = df_exams.copy()
-        chart_exams["医学部ボーダー線"] = MED_BORDER
-        chart_df = chart_exams[["date", "math_dev", "eng_dev", "sci_dev", "total_dev", "医学部ボーダー線"]].rename(columns={
-            "math_dev": "数学",
-            "eng_dev": "英語",
-            "sci_dev": "理科",
-            "total_dev": "総合"
+        chart_exams["医学部目安(68)"] = MED_BORDER
+        chart_df = chart_exams[["date", "math_dev", "eng_dev", "sci_dev", "total_dev", "医学部目安(68)"]].rename(columns={
+            "math_dev": "数学", "eng_dev": "英語", "sci_dev": "理科", "total_dev": "総合"
         }).set_index("date")
-        
         st.line_chart(chart_df)
-        
-        # 直近テストの講評＆順位
-        with st.container(border=True):
-            st.markdown(f"#### 🏆 直近結果: 『{latest_exam['exam_name']}』({latest_exam['date']})")
-            st.write(f"・**校内順位**: `{latest_exam['school_rank']}`")
-            st.write(f"・**学習成果メモ**: {latest_exam['memo']}")
-            if gap_total >= 0:
-                st.success(f"🎉 **医学部合格圏内**: 総合偏差値がボーダー（68.0）を上回っています！特に数学（偏差値{cur_math}）のリードを維持しつつ、英語（偏差値{cur_eng}）を68に乗せれば盤石のA判定が見えてきます。")
-            else:
-                st.warning(f"⚠️ **ボーダーまであと {abs(gap_total)}**: 英語・理科の基礎論点を固めることで、十分合格圏内へ浮上できるポジションです。")
 
-    # 成績新規登録フォーム
-    with st.expander("➕ 新しい模試・定期テストの成績を記録する"):
-        with st.form("add_exam_form"):
-            in_name = st.text_input("模試・テスト名:", placeholder="例: 第2回 駿台高1全国模試")
-            in_date = st.date_input("実施日:", value=datetime.date.today())
+        with st.container(border=True):
+            st.markdown(f"**直近記録**: 『{latest_exam['exam_name']}』({latest_exam['date']}) ｜ 順位: `{latest_exam['school_rank']}`")
+            if latest_exam["memo"]:
+                st.write(f"メモ: {latest_exam['memo']}")
+
+    with st.expander("➕ 新しい模試・テスト結果を記録する", expanded=False):
+        with st.form("add_exam_form", clear_on_submit=True):
+            in_name = st.text_input("テスト・模試名:", placeholder="例: 1月 進研模試")
+            in_date = st.date_input("実施日:", value=today_dt)
             ec1, ec2, ec3, ec4 = st.columns(4)
             with ec1:
-                in_math = st.number_input("数学 偏差値:", value=68.0, step=0.5)
+                in_math = st.number_input("数学 偏差値:", value=60.0, step=0.5)
             with ec2:
-                in_eng = st.number_input("英語 偏差値:", value=65.0, step=0.5)
+                in_eng = st.number_input("英語 偏差値:", value=60.0, step=0.5)
             with ec3:
-                in_sci = st.number_input("理科 偏差値:", value=67.0, step=0.5)
+                in_sci = st.number_input("理科 偏差値:", value=60.0, step=0.5)
             with ec4:
-                in_tot = st.number_input("総合 偏差値:", value=67.0, step=0.5)
-            in_rank = st.text_input("順位:", placeholder="例: 理数科 5位 / 学年 9位")
-            in_memo = st.text_area("反省・成果メモ:", placeholder="例: 数学はFocus Gold類題が完答できた。英語の長文読解速度が課題。")
-            
-            if st.form_submit_button("💾 成績を保存してグラフに反映"):
+                in_tot = st.number_input("総合 偏差値:", value=60.0, step=0.5)
+            in_rank = st.text_input("順位・判定メモ:", placeholder="例: 学年 ○位")
+            in_memo = st.text_area("振り返りメモ:", placeholder="できたこと・次への課題")
+            if st.form_submit_button("💾 成績を保存"):
                 if in_name.strip():
-                    local_add_exam_record(in_name, in_date.strftime("%Y-%m-%d"), in_math, in_eng, in_sci, in_tot, in_rank, in_memo)
-                    st.toast(f"『{in_name}』の成績を記録しました！")
+                    local_add_exam_record(in_name.strip(), in_date.strftime("%Y-%m-%d"), in_math, in_eng, in_sci, in_tot, in_rank, in_memo)
+                    st.toast(f"『{in_name.strip()}』を記録しました！")
                     st.rerun()
                 else:
                     st.warning("テスト名を入力してください。")
 
     st.markdown("---")
 
-    # ----------------------------------------------------
-    # 新機能: 📚 Focus Gold ＆ 理科 単元別マスター進捗マップ
-    # ----------------------------------------------------
-    st.subheader("📚 Focus Gold ＆ 理科 単元別マスター進捗マップ")
-    st.caption("松江北高校 理数科カリキュラム × 医学部現役合格に必要な全単元（数I・A、先取り数II・B、物理基礎、化学基礎）の習得状況を網羅管理します。Focus Gold例題・類題をマスターしたらチェックを入れましょう。")
+    # 4. 単元別マスター進捗マップ
+    st.subheader("📚 単元別マスター進捗マップ")
+    st.caption("学校の授業や手持ちの問題集で終わった単元を自分のペースでチェックできます。")
 
     df_all_units = local_get_unit_progress()
-
     if not df_all_units.empty:
-        # 全体メトリクス
         total_units_count = len(df_all_units)
         fg_mastered_count = int(df_all_units["focus_gold_ok"].sum())
         overall_pct = (fg_mastered_count / total_units_count) if total_units_count > 0 else 0.0
 
-        u_m1, u_m2, u_m3 = st.columns([1, 2, 1])
+        u_m1, u_m2 = st.columns([1, 2])
         with u_m1:
-            st.metric("総単元マスター数", f"{fg_mastered_count} / {total_units_count} 単元", delta=f"{int(overall_pct * 100)}% 完了")
+            st.metric("マスター済み単元", f"{fg_mastered_count} / {total_units_count}", delta=f"{int(overall_pct * 100)}%")
         with u_m2:
-            st.write(f"**全科目総合 Focus Gold 網羅率**: `{int(overall_pct * 100)}%`")
             st.progress(overall_pct)
-        with u_m3:
-            st.badge("医学部現役合格目安: 高1末までに60%以上", icon="🎯")
 
-        st.markdown("<br>", unsafe_allow_html=True)
-
-        # 科目別タブ
-        u_tab_math1, u_tab_math2, u_tab_phys, u_tab_chem = st.tabs([
-            "📐 数学I・A",
-            "🚀 数学II・B 先取り",
-            "⚡ 物理基礎",
-            "🧪 化学基礎"
-        ])
-
-        subject_tab_pairs = [
-            ("数学I・A", u_tab_math1, "Focus Gold 数学I+A 完全制覇"),
-            ("数学II・B 先取り", u_tab_math2, "理数科アドバンテージ Focus Gold II+B"),
-            ("物理基礎", u_tab_phys, "物理のエッセンス・定期テスト満点"),
-            ("化学基礎", u_tab_chem, "モル計算・酸塩基・酸化還元マスター")
-        ]
-
+        subjects_present = list(dict.fromkeys(df_all_units["subject"].tolist()))
+        unit_tabs = st.tabs(subjects_present)
         status_options = ["未着手 ⚪", "学習中 🟡", "一通り完了 🔵", "Focus Goldマスター 🎓"]
 
-        for subj_name, target_tab, target_sub_desc in subject_tab_pairs:
+        for subj_name, target_tab in zip(subjects_present, unit_tabs):
             with target_tab:
                 subj_df = df_all_units[df_all_units["subject"] == subj_name]
-                s_total = len(subj_df)
-                s_master = int(subj_df["focus_gold_ok"].sum()) if not subj_df.empty else 0
-                s_pct = (s_master / s_total) if s_total > 0 else 0.0
+                for _, u_row in subj_df.iterrows():
+                    uid = int(u_row["id"])
+                    uname = str(u_row["unit_name"])
+                    ustatus = str(u_row["status"])
+                    ufg = bool(u_row["focus_gold_ok"])
 
-                c_info1, c_info2 = st.columns([3, 1])
-                with c_info1:
-                    st.markdown(f"#### {subj_name} — {target_sub_desc}")
-                    st.progress(s_pct)
-                with c_info2:
-                    st.metric("マスター率", f"{s_master} / {s_total} 単元", delta=f"{int(s_pct*100)}%")
+                    col_u1, col_u2, col_u3 = st.columns([3, 2, 1.5])
+                    with col_u1:
+                        st.write(f"**{uname}**")
+                    with col_u2:
+                        current_idx = status_options.index(ustatus) if ustatus in status_options else 0
+                        new_status = st.selectbox(
+                            "ステータス", status_options, index=current_idx,
+                            key=f"status_sel_{uid}", label_visibility="collapsed"
+                        )
+                    with col_u3:
+                        new_fg = st.checkbox("マスター済 🎓", value=ufg, key=f"fg_chk_{uid}")
 
-                st.markdown("---")
+                    if new_status != ustatus or new_fg != ufg:
+                        local_update_unit_progress(uid, new_status, new_fg)
+                        st.toast(f"💾 『{uname}』を更新しました")
+                        st.rerun()
 
-                if subj_df.empty:
-                    st.info(f"{subj_name} の単元データがまだありません。")
-                else:
-                    for _, u_row in subj_df.iterrows():
-                        uid = int(u_row["id"])
-                        uname = str(u_row["unit_name"])
-                        ustatus = str(u_row["status"])
-                        ufg = bool(u_row["focus_gold_ok"])
-
-                        col_u1, col_u2, col_u3 = st.columns([3, 2, 1.5])
-                        with col_u1:
-                            st.write(f"**{uname}**")
-                            st.caption(f"最終更新: {u_row.get('updated_at', '-')}")
-                        with col_u2:
-                            current_idx = status_options.index(ustatus) if ustatus in status_options else 0
-                            new_status = st.selectbox(
-                                "ステータス",
-                                status_options,
-                                index=current_idx,
-                                key=f"status_sel_{uid}",
-                                label_visibility="collapsed"
-                            )
-                        with col_u3:
-                            new_fg = st.checkbox(
-                                "FGマスター 🎓",
-                                value=ufg,
-                                key=f"fg_chk_{uid}"
-                            )
-
-                        if new_status != ustatus or new_fg != ufg:
-                            local_update_unit_progress(uid, new_status, new_fg)
-                            st.toast(f"💾 『{uname}』の状態を更新しました！（{new_status}）")
-                            st.rerun()
-
-                        st.markdown("<hr style='margin: 4px 0; border: none; border-top: 1px dashed #e2e8f0;'>", unsafe_allow_html=True)
-
-        # 単元手動追加フォーム
-        with st.expander("➕ 新しい単元・特訓論点をリストに追加する"):
-            with st.form("add_unit_form"):
-                a_sub = st.selectbox("科目:", ["数学I・A", "数学II・B 先取り", "物理基礎", "化学基礎"])
-                a_name = st.text_input("単元名・論点名:", placeholder="例: 共通テスト特訓 確率漸化式")
+        with st.expander("➕ 新しい単元・英語や情報の項目を追加する", expanded=False):
+            with st.form("add_unit_form", clear_on_submit=True):
+                a_sub = st.selectbox("科目:", ["数学I・A", "数学II・B 先取り", "物理基礎", "化学基礎", "英語", "国語・情報"])
+                a_name = st.text_input("単元名・教材名:", placeholder="例: 英語 関係代名詞 / ターゲット1900 1〜500")
                 a_stat = st.selectbox("初期状態:", status_options)
-                a_fg = st.checkbox("Focus Goldマスター済み")
-                if st.form_submit_button("💾 単元を追加する"):
+                a_fg = st.checkbox("マスター済み")
+                if st.form_submit_button("💾 追加する"):
                     if a_name.strip():
                         local_add_unit_progress(a_sub, a_name.strip(), a_stat, a_fg)
-                        st.toast(f"『{a_name}』を追加しました！")
+                        st.toast(f"『{a_name.strip()}』を追加しました！")
                         st.rerun()
                     else:
                         st.warning("単元名を入力してください。")
-
-
-# ==========================================
-# タブ5: 💬 24時間質問部屋
-# ==========================================
-with tab5:
-    st.header("💬 24時間質問部屋（ソクラテス式AI対話 × 自動対話保存）")
-    st.caption("AIは安易に答えを教えません。対話と発問を通じて、あなた自身が解答の糸口を掴めるようアシストします。会話は自動保存されます。")
-    
-    chat_logs = local_get_chat_history()
-    
-    for msg in chat_logs:
-        avatar = "🧑‍🎓" if msg["role"] == "user" else "🏛️"
-        with st.chat_message(msg["role"], avatar=avatar):
-            st.markdown(msg["content"])
-            
-    if user_prompt := st.chat_input("質問や考えを入力してください（例: 真ん中は1だから、頂点が1より左なら右端のほうが遠くなる…？）"):
-        local_add_chat_message("user", user_prompt)
-        with st.chat_message("user", avatar="🧑‍🎓"):
-            st.markdown(user_prompt)
-            
-        with st.spinner("ソクラテス先生が考え中..."):
-            gemini_key = get_gemini_api_key()
-            if gemini_key:
-                socrates_system_instruction = """
-                あなたは「ソクラテス式AI学習メンター」です。
-                受講生は松江北高校 理数科の高校1年生で、将来国公立大学医学部医学科を目指しています。
-                【指導方針】
-                1. 絶対に直接的な正解や計算結果を教えてはいけません。
-                2. 生徒の着眼点や努力を認めつつ、「なぜそうなると思う？」「基本の定義は何だった？」といった思考を促す問いかけ（発問）や直感的なアナロジー（比喩）を投げかけてください。
-                3. 必要に応じて「Focus Goldの該当例題を見てごらん」といった自走のヒントを与えてください。
-                4. 口調は温かく、知性と敬意に満ちた丁寧語で話してください。
-                """
-                recent_history = "\n".join([f"{m['role']}: {m['content']}" for m in chat_logs[-4:]])
-                prompt = f"これまでの対話:\n{recent_history}\n生徒の最新の発言: {user_prompt}\nソクラテスメンターとしての返答:"
-                response = call_gemini(prompt, socrates_system_instruction)
-            else:
-                response = None
-
-            if not response:
-                response = f"その着眼点、素晴らしいですね！「{user_prompt}」という気付きがまさに本質です。軸と定義域の中心の位置関係を考えると、どちらの端点がより遠くなるかが一目瞭然ですね。Focus Gold の例題65の図とも照らし合わせてみましょう！"
-            
-            local_add_chat_message("assistant", response)
-            with st.chat_message("assistant", avatar="🏛️"):
-                st.markdown(response)
-                
-            st.rerun()

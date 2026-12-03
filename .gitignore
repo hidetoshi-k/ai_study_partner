@@ -17,3 +17,7 @@ service_account.json
 .DS_Store
 Thumbs.db
 
+# Local SQLite database (auto-created by app.py on startup)
+*.db
+
+
